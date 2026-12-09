@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+/.mypy_cache/
+/.ruff_cache/
+/.fse/
+.venv/
+.env
+.env.*
+*.egg-info/
+build/
+dist/
+/AGENTS.md

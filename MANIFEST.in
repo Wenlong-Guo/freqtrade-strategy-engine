@@ -1,0 +1,4 @@
+exclude AGENTS.md
+prune .mypy_cache
+prune .ruff_cache
+prune .fse
