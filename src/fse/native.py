@@ -28,7 +28,7 @@ from .spec import DIGEST, ValidationError, digest, encode_json, parse_json
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _STRATEGY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _VERSION = re.compile(rb"^Freqtrade Version:[ \t]*freqtrade[ \t]+(\S+)", re.MULTILINE)
-_ROLES = {"strategy", "config", "data", "dependency", "parameters"}
+_ROLES = {"strategy", "config", "data", "dependency", "parameters", "search", "research"}
 _ALLOWED_OPTIONS = {"timerange", "data_dir", "fee", "freqtrade_version"}
 _NATIVE_KINDS = {"backtest": "backtesting", "hyperopt": "hyperopt",
                  "lookahead": "lookahead-analysis", "recursive": "recursive-analysis"}
@@ -263,6 +263,12 @@ def _spec_files(spec: dict[str, Any], supplied: dict[str, bytes] | None = None,
                 or type(sidecar.get("ft_stratparam_v")) is not int or sidecar["ft_stratparam_v"] != 1
                 or encode_json(sidecar.get("params")) != encode_json(parameters)):
             raise ValueError("Frozen candidate parameters do not match the Freqtrade parameters sidecar")
+    if roles.get("search"):
+        from .search_jobs import validate_search_input
+
+        if len(roles["search"]) != 1:
+            raise ValidationError("A native job can bind only one frozen search run.")
+        validate_search_input(spec, contents[roles["search"][0]])
     return contents, {"config": config_path, "strategy": strategy_path, "entrypoint": entrypoint,
                       "kind": kind, "options": options}
 

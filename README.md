@@ -132,6 +132,31 @@ Automatic analysis sends a versioned request containing the job and attempt IDs,
 
 The same workspace and command can resume a confirmed pre-launch claim. FSE renews local process leases while a child runs. An expired lease still needs a verified exited process scope before FSE can archive the interruption and allow the queue to advance. Partial native evidence is preserved. Restore the original workspace and command to reconcile an unresolved claim. Older claims continue to accept their original terminal receipts after an upgrade.
 
+## Automatic research loops
+
+Run `fse init` to add the loop tables to an existing SQLite, PostgreSQL or MySQL project. Add a project-owned `continuation` command to `.fse/worker.json` and authorize a loop against original job identities or pinned external evidence. The project supplies its acceptance rules, version identifiers and budget. The worker looks up completed native receipts, fills missing analysis where configured, saves the decision and frozen input bytes, then admits the approved wave to the native queue. The store commits admission and budget together.
+
+```sh
+fse loop preflight --file loop.json
+fse loop start --file loop.json
+fse worker --poll-interval 5
+fse loop status --task TASK
+fse loop history --task TASK
+```
+
+Use `fse loop pause --task TASK` and `fse loop resume --task TASK` to control an existing authorization. An analysis host can run `fse worker --continuation-only` alongside a native worker. The [continuation contract](skills/fse-loop/references/continuation.md) defines the callback, budget units and historical references.
+
+## Indicator search
+
+From a strategy directory, use `fse search plan` to count ordered constraints and legal points, `fse search freeze` to pin the training data and budget, and `fse search grid` to enumerate the remaining ordinary backtests for a run. Submit project-prepared specs through the existing native routes. Use `fse search reconcile` with verified external receipts or archived FSE jobs to see plans, admissions, actual grid executions, actual Hyperopt epochs and uncovered evidence. Start from the [search spec](skills/fse-search/references/spec-and-accounting.md).
+
+Run the optional [native smoke](tests/fixtures/search_real/smoke.py) from this checkout with Freqtrade 2026.10 and its Hyperopt extra. It uses synthetic candles and local market metadata in a disposable project.
+
+```sh
+FSE_REAL_FREQTRADE_PYTHON="$VIRTUAL_ENV/bin/python" \
+  "$VIRTUAL_ENV/bin/python" tests/fixtures/search_real/smoke.py
+```
+
 ## Release evidence
 
 Set `constraints.release` before the candidate's holdout job is prepared. Include `target_mode`, UTC date ranges `windows.training`, `windows.research` and `windows.holdout`, the `stress_fee`, and a `project_checks` array for additional audit checks. Freeze an explicit base fee with the candidate, `baseline_job` as the UUID of the frozen base-fee baseline, and `comparison_gates` as the required candidate-minus-baseline deltas. Each comparison gate has `metric`, `source`, `unit`, `op` and `delta_threshold`. FSE measures each delta independently at base and stressed fees. Preserve the project audit and supporting evidence by input, result and artifact SHA-256.
@@ -144,7 +169,9 @@ The input can reference archived jobs under `baseline`, `stress_candidate`, `str
 
 ## MCP and skills
 
-Install the `mcp` extra and start `fse --project <directory> mcp` for read-only stdio. `health`, `task_list`, `task_get`, `job_get`, and `events` inspect research state. `job_result` and `archive_list` read archived evidence metadata with a built-in execution store. Use the returned event cursor or `analysis_id` to resume after an interruption. `include_spec` and the result and analysis JSON fields preserve exact decimal values.
+Install the `mcp` extra and start `fse --project <directory> mcp` for read-only stdio. `health`, `task_list`, `task_get`, `job_get`, and `events` inspect research state. `job_result` and `archive_list` read archived evidence metadata with a built-in execution store. `loop_get` reads the phase, last decision, next action and budget after the loop schema upgrade. Use the returned event cursor or `analysis_id` to resume after an interruption. `include_spec` and the result and analysis JSON fields preserve exact decimal values.
+
+The wheel includes the Skills and their references under `share/fse/skills` in the installation environment. Copy each required Skill directory with its references into the strategy project's `.agents/skills/` before opening a new Orca or Codex chat on the project.
 
 | Skill | Use |
 | --- | --- |

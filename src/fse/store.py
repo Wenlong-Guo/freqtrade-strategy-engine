@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import ssl
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,7 +20,9 @@ from .spec import Spec, ValidationError, digest, encode_json, identifier, parse_
 ARCHIVE_SCHEMA_VERSION = 2
 QUEUE_SCHEMA_VERSION = 3
 DISPATCH_SCHEMA_VERSION = 4
-SCHEMA_VERSION = 5
+LEASE_SCHEMA_VERSION = 5
+LOOP_SCHEMA_VERSION = 6
+SCHEMA_VERSION = LOOP_SCHEMA_VERSION
 LEASE_SECONDS = 30
 SCHEMA_LOCK = int.from_bytes(b"fse-init", "big")
 SCHEMA = (
@@ -91,6 +93,24 @@ SCHEMA = (
         PRIMARY KEY (project_id, job_id, stage),
         FOREIGN KEY (project_id, job_id, stage) REFERENCES fse_dispatch(project_id, job_id, stage)
     )""",
+    """CREATE TABLE IF NOT EXISTS fse_loops (
+        project_id VARCHAR(36) NOT NULL, task VARCHAR(63) NOT NULL,
+        profile VARCHAR(63) NOT NULL, revision BIGINT NOT NULL, state VARCHAR(32) NOT NULL,
+        anchor_sha256 VARCHAR(64) NOT NULL, record TEXT NOT NULL,
+        PRIMARY KEY (project_id, task), UNIQUE (project_id, anchor_sha256),
+        FOREIGN KEY (project_id) REFERENCES fse_projects(project_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS fse_loop_jobs (
+        project_id VARCHAR(36) NOT NULL, task VARCHAR(63) NOT NULL, job_id VARCHAR(36) NOT NULL,
+        PRIMARY KEY (project_id, job_id),
+        FOREIGN KEY (project_id, task) REFERENCES fse_loops(project_id, task),
+        FOREIGN KEY (project_id, job_id) REFERENCES fse_jobs(project_id, job_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS fse_loop_decisions (
+        project_id VARCHAR(36) NOT NULL, task VARCHAR(63) NOT NULL, step BIGINT NOT NULL,
+        decision TEXT NOT NULL, PRIMARY KEY (project_id, task, step),
+        FOREIGN KEY (project_id, task) REFERENCES fse_loops(project_id, task)
+    )""",
 )
 JOB_FIELDS = "job_id, task, iteration, state, input_sha256, prepared_at"
 
@@ -121,6 +141,13 @@ class ResearchStore(Protocol):
     def task(self, task: str) -> dict[str, Any]: ...
     def job(self, job_id: str, *, include_spec: bool = False) -> dict[str, Any]: ...
     def events(self, *, after: int = 0, limit: int = 50) -> dict[str, Any]: ...
+    def loop_get(self, task: str) -> dict[str, Any] | None: ...
+    def loop_active(self, profile: str) -> list[dict[str, Any]]: ...
+    def loop_register(self, record: dict[str, Any], bindings: Sequence[tuple[str, str, Mapping[str, bytes] | None]] = ()) -> dict[str, Any]: ...
+    def loop_update(self, task: str, revision: int, record: dict[str, Any], *, decision: tuple[int, dict[str, Any]] | None = None,
+                    stage: Sequence[tuple[Spec, Mapping[str, bytes]]] = (), admit: Sequence[str] = ()) -> dict[str, Any] | None: ...
+    def loop_history(self, task: str) -> list[dict[str, Any]]: ...
+    def job_identity(self, spec: Spec) -> dict[str, Any]: ...
 
 
 def open_store(project: Project) -> ResearchStore:
@@ -291,8 +318,10 @@ class Store:
             capabilities.extend(["queue", "automatic_analysis"])
         if current["schema_version"] >= DISPATCH_SCHEMA_VERSION:
             capabilities.append("launch_recovery")
-        if current["schema_version"] >= SCHEMA_VERSION:
+        if current["schema_version"] >= LEASE_SCHEMA_VERSION:
             capabilities.append("dispatch_lease")
+        if current["schema_version"] >= LOOP_SCHEMA_VERSION:
+            capabilities.append("loop")
         return {
             "ready": True,
             "project": self.project.name,
@@ -308,45 +337,289 @@ class Store:
         self._query(db, "UPDATE fse_projects SET event_cursor=? WHERE project_id=?", cursor, self.project_id)
 
     def prepare(self, spec: Spec) -> dict[str, Any]:
+        with self._connection(write=True) as db:
+            project = self._check(db, lock=True)
+            if project["schema_version"] >= LOOP_SCHEMA_VERSION:
+                reserved = self._query(
+                    db, "SELECT 1 FROM fse_loops WHERE project_id=? AND task=?",
+                    self.project_id, spec.task,
+                ).fetchone()
+                existing = self._query(
+                    db, f"SELECT {JOB_FIELDS} FROM fse_jobs WHERE project_id=? AND task=? AND iteration=?",
+                    self.project_id, spec.task, spec.iteration,
+                ).fetchone()
+                if reserved is not None and existing is None:
+                    raise StoreError("Jobs for a research loop must be staged through loop_update.")
+            return self._prepare_in_transaction(db, spec)
+
+    def _prepare_in_transaction(self, db: Any, spec: Spec) -> dict[str, Any]:
         contract_sha = digest(spec.contract)
         input_sha = digest(spec.snapshot)
         job_id = str(uuid5(self.project.id, encode_json([spec.task, spec.iteration, input_sha])))
-        with self._connection(write=True) as db:
-            project = self._check(db, lock=True)
-            task = self._query(
-                db, "SELECT contract_sha256 FROM fse_tasks WHERE project_id=? AND task=?",
-                self.project_id, spec.task,
-            ).fetchone()
-            if task is None:
-                self._query(
-                    db, "INSERT INTO fse_tasks(project_id, task, goal, contract_sha256, contract) "
-                    "VALUES (?,?,?,?,?)", self.project_id, spec.task, spec.goal, contract_sha, spec.contract,
-                )
-            elif task["contract_sha256"] != contract_sha:
-                raise StoreError("The task contract is frozen. Register changed boundaries as a new task.")
-            previous = self._query(
-                db, f"SELECT {JOB_FIELDS} FROM fse_jobs WHERE project_id=? AND task=? AND iteration=?",
-                self.project_id, spec.task, spec.iteration,
-            ).fetchone()
-            if previous is not None:
-                if previous["input_sha256"] != input_sha:
-                    raise StoreError("This iteration is frozen. Register the change in the next iteration.")
-                return {**dict(previous), "reused": True}
-            last = self._query(
-                db, "SELECT COALESCE(MAX(iteration), 0) AS last_iteration FROM fse_jobs "
-                "WHERE project_id=? AND task=?", self.project_id, spec.task,
-            ).fetchone()
-            if spec.iteration != last["last_iteration"] + 1:
-                raise StoreError("Iterations must be registered in order starting at 1.")
-            at = datetime.now(UTC).isoformat(timespec="microseconds")
+        task = self._query(
+            db, "SELECT contract_sha256 FROM fse_tasks WHERE project_id=? AND task=?",
+            self.project_id, spec.task,
+        ).fetchone()
+        if task is None:
             self._query(
-                db, "INSERT INTO fse_jobs(project_id, job_id, task, iteration, state, input_sha256, spec, "
-                "prepared_at) VALUES (?,?,?,?,'prepared',?,?,?)",
-                self.project_id, job_id, spec.task, spec.iteration, input_sha, spec.snapshot, at,
+                db, "INSERT INTO fse_tasks(project_id, task, goal, contract_sha256, contract) "
+                "VALUES (?,?,?,?,?)", self.project_id, spec.task, spec.goal, contract_sha, spec.contract,
             )
-            self._event(db, project["event_cursor"] + 1, job_id, "job.prepared", at)
+        elif task["contract_sha256"] != contract_sha:
+            raise StoreError("The task contract is frozen. Register changed boundaries as a new task.")
+        previous = self._query(
+            db, f"SELECT {JOB_FIELDS} FROM fse_jobs WHERE project_id=? AND task=? AND iteration=?",
+            self.project_id, spec.task, spec.iteration,
+        ).fetchone()
+        if previous is not None:
+            if previous["input_sha256"] != input_sha:
+                raise StoreError("This iteration is frozen. Register the change in the next iteration.")
+            return {**dict(previous), "reused": True}
+        last = self._query(
+            db, "SELECT COALESCE(MAX(iteration), 0) AS last_iteration FROM fse_jobs "
+            "WHERE project_id=? AND task=?", self.project_id, spec.task,
+        ).fetchone()
+        if spec.iteration != last["last_iteration"] + 1:
+            raise StoreError("Iterations must be registered in order starting at 1.")
+        at = datetime.now(UTC).isoformat(timespec="microseconds")
+        self._query(
+            db, "INSERT INTO fse_jobs(project_id, job_id, task, iteration, state, input_sha256, spec, "
+            "prepared_at) VALUES (?,?,?,?,'prepared',?,?,?)",
+            self.project_id, job_id, spec.task, spec.iteration, input_sha, spec.snapshot, at,
+        )
+        cursor = self._query(db, "SELECT event_cursor FROM fse_projects WHERE project_id=?", self.project_id).fetchone()
+        self._event(db, int(cursor["event_cursor"]) + 1, job_id, "job.prepared", at)
         return {"job_id": job_id, "task": spec.task, "iteration": spec.iteration, "state": "prepared",
                 "input_sha256": input_sha, "prepared_at": at, "reused": False}
+
+    def _loop_schema(self, db: Any, *, write: bool = False) -> int:
+        current = self._check(db, lock=write)
+        if current["schema_version"] < LOOP_SCHEMA_VERSION:
+            raise StoreError("Run fse init to install the durable research loop tables.")
+        return int(current["event_cursor"])
+
+    def _loop_job_task(self, db: Any, job_id: str) -> str | None:
+        row = self._query(db, "SELECT task FROM fse_loop_jobs WHERE project_id=? AND job_id=?",
+                          self.project_id, job_id).fetchone()
+        return str(row["task"]) if row is not None else None
+
+    def _is_loop_member(self, db: Any, job_id: str) -> bool:
+        if self._check(db)["schema_version"] < LOOP_SCHEMA_VERSION:
+            return False
+        return self._loop_job_task(db, job_id) is not None
+
+    def _loop_row(self, db: Any, task: str) -> Any:
+        return self._query(
+            db, "SELECT profile, revision, state, anchor_sha256, record FROM fse_loops "
+            "WHERE project_id=? AND task=?", self.project_id, task,
+        ).fetchone()
+
+    @staticmethod
+    def _loop_projection(row: Any) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {**parse_json(row["record"]), "revision": int(row["revision"])}
+
+    def loop_get(self, task: str) -> dict[str, Any] | None:
+        identifier(task, "task")
+        with self._connection() as db:
+            self._loop_schema(db)
+            return self._loop_projection(self._loop_row(db, task))
+
+    def loop_active(self, profile: str) -> list[dict[str, Any]]:
+        identifier(profile, "worker profile")
+        with self._connection() as db:
+            self._loop_schema(db)
+            rows = self._query(
+                db, "SELECT record, revision FROM fse_loops WHERE project_id=? AND profile=? AND state='active' "
+                "ORDER BY task", self.project_id, profile,
+            )
+            return [{**parse_json(row["record"]), "revision": int(row["revision"])} for row in rows]
+
+    def job_identity(self, spec: Spec) -> dict[str, Any]:
+        input_sha = digest(spec.snapshot)
+        return {
+            "job_id": str(uuid5(self.project.id, encode_json([spec.task, spec.iteration, input_sha]))),
+            "task": spec.task, "iteration": spec.iteration, "input_sha256": input_sha,
+        }
+
+    def _attach_loop_job(self, db: Any, task: str, job_id: str, input_sha256: str,
+                         files: Mapping[str, bytes] | None, profile: str, cursor: int) -> int:
+        job = self._frozen_job(db, job_id, input_sha256)
+        if job["task"] != task:
+            raise StoreError("Loop job bindings must belong to the registered loop task.")
+        route = self._profile(db, job_id)
+        if route is not None and route != profile:
+            raise StoreError("The job is already assigned to a different worker profile.")
+        member = self._loop_job_task(db, job_id)
+        if member is not None and member != task:
+            raise StoreError("The job already belongs to another research loop.")
+        if member is None:
+            self._query(db, "INSERT INTO fse_loop_jobs(project_id, task, job_id) VALUES (?,?,?)",
+                        self.project_id, task, job_id)
+        if files is not None:
+            if route is not None:
+                raise StoreError("The job was already enqueued before loop registration; retry via the normal start path.")
+            else:
+                if job["state"] != "prepared":
+                    raise StoreError("Terminal or manually claimed jobs cannot be routed during registration.")
+                self._save_inputs(db, job, files)
+                self._query(db, "INSERT INTO fse_queue(project_id, job_id, profile, queue_order) VALUES (?,?,?,?)",
+                            self.project_id, job_id, profile, cursor)
+                self._job_state(db, cursor, job_id, "queued")
+                return cursor + 1
+        elif route is not None:
+            if job["state"] not in {"queued", "claimed", "completed", "failed"}:
+                raise StoreError("A routed job must already be queued or terminal.")
+        elif job["state"] == "prepared":
+            raise StoreError("A prepared loop registration requires input bytes so they can be archived atomically.")
+        elif job["state"] not in {"claimed", "completed", "failed"}:
+            raise StoreError("The job state cannot be bound to a research loop.")
+        return cursor
+
+    def loop_register(
+        self, record: dict[str, Any],
+        bindings: Sequence[tuple[str, str, Mapping[str, bytes] | None]] = (),
+    ) -> dict[str, Any]:
+        task = identifier(record.get("task"), "task")
+        profile = identifier(record.get("profile"), "worker profile")
+        state = identifier(record.get("state"), "loop state")
+        anchor = record.get("anchor_sha256")
+        start = record.get("start_sha256")
+        if (not isinstance(anchor, str) or len(anchor) != 64 or any(c not in "0123456789abcdef" for c in anchor)
+                or not isinstance(start, str) or len(start) != 64
+                or any(c not in "0123456789abcdef" for c in start)):
+            raise StoreError("Loop registration requires anchor_sha256 and start_sha256 hashes.")
+        if record.get("revision", 0) not in (0, 1):
+            raise StoreError("A new loop must start at revision 0 or 1.")
+        stored_record = {key: value for key, value in record.items() if key != "revision"}
+        encoded = encode_json(stored_record)
+        with self._connection(write=True) as db:
+            cursor = self._loop_schema(db, write=True) + 1
+            existing = self._loop_row(db, task)
+            if existing is not None:
+                saved = parse_json(existing["record"])
+                if saved.get("start_sha256") != start:
+                    raise StoreError("The loop task is already registered with a different start identity.")
+                return self._loop_projection(existing) or {}
+            else:
+                local = self._query(
+                    db, "SELECT MAX(iteration) AS last_iteration FROM fse_jobs WHERE project_id=? AND task=?",
+                    self.project_id, task,
+                ).fetchone()
+                latest = local["last_iteration"]
+                if bindings:
+                    selected: list[int] = []
+                    for job_id, input_sha256, _files in bindings:
+                        bound = self._frozen_job(db, job_id, input_sha256)
+                        if bound["task"] != task:
+                            raise StoreError("Loop job bindings must belong to the registered loop task.")
+                        selected.append(int(bound["iteration"]))
+                    if latest is None or max(selected) != int(latest):
+                        raise StoreError("Local loop bindings must end at the task's latest registered iteration.")
+                elif latest is not None:
+                    raise StoreError("An external loop cannot reuse a task slug with existing local jobs.")
+                self._query(db, "INSERT INTO fse_loops(project_id, task, profile, revision, state, anchor_sha256, record) "
+                                "VALUES (?,?,?,?,?,?,?)", self.project_id, task, profile, 1, state, anchor, encoded)
+            for job_id, input_sha256, files in bindings:
+                cursor = self._attach_loop_job(db, task, job_id, input_sha256, files, profile, cursor)
+        return {**stored_record, "revision": 1}
+
+    def _verify_archived_inputs(self, db: Any, job: Any) -> dict[str, bytes]:
+        expected = {"inputs/" + item["path"]: item["sha256"] for item in parse_json(job["spec"])["inputs"]}
+        rows = self._query(
+            db, "SELECT path, sha256 FROM fse_artifacts WHERE project_id=? AND job_id=?",
+            self.project_id, job["job_id"],
+        )
+        actual = {row["path"]: row["sha256"] for row in rows if row["path"].startswith("inputs/")}
+        if actual != expected:
+            raise StoreError("The staged job's archived inputs are incomplete.")
+        files: dict[str, bytes] = {}
+        for path, sha in actual.items():
+            chunks = self._query(
+                db, "SELECT content FROM fse_chunks WHERE project_id=? AND sha256=? ORDER BY ordinal",
+                self.project_id, sha,
+            )
+            content = b"".join(bytes(chunk["content"]) for chunk in chunks)
+            if hashlib.sha256(content).hexdigest() != sha:
+                raise StoreError("Staged input bytes failed SHA-256 verification.")
+            files[path] = content
+        if {row["path"]: row["sha256"] for row in manifest(files, "inputs")} != actual:
+            raise StoreError("Staged input archive does not match its frozen manifest.")
+        return files
+
+    def loop_update(
+        self, task: str, revision: int, record: dict[str, Any], *,
+        decision: tuple[int, dict[str, Any]] | None = None,
+        stage: Sequence[tuple[Spec, Mapping[str, bytes]]] = (), admit: Sequence[str] = (),
+    ) -> dict[str, Any] | None:
+        identifier(task, "task")
+        if stage and admit:
+            raise StoreError("Loop jobs must be staged and committed before a later admission update.")
+        encoded = encode_json({key: value for key, value in record.items() if key != "revision"})
+        with self._connection(write=True) as db:
+            cursor = self._loop_schema(db, write=True) + 1
+            current = self._loop_row(db, task)
+            if current is None or int(current["revision"]) != revision:
+                return None
+            profile = str(current["profile"])
+            if record.get("task") != task or record.get("profile") != profile:
+                raise StoreError("Loop updates cannot change task or worker profile.")
+            if (stage or admit) and (current["state"] != "active" or record.get("state") != "active"):
+                raise StoreError("Only an active research loop can stage or admit jobs.")
+            saved_record = parse_json(current["record"])
+            if (record.get("anchor_sha256") != current["anchor_sha256"]
+                    or record.get("start_sha256") != saved_record.get("start_sha256")):
+                raise StoreError("Loop updates cannot change the original anchor or start identity.")
+            if decision is not None:
+                step, value = decision
+                if step < 0:
+                    raise StoreError("Decision step must be nonnegative.")
+                saved = encode_json(value)
+                previous = self._query(db, "SELECT decision FROM fse_loop_decisions "
+                                       "WHERE project_id=? AND task=? AND step=?",
+                                       self.project_id, task, step).fetchone()
+                if previous is None:
+                    self._query(db, "INSERT INTO fse_loop_decisions(project_id, task, step, decision) VALUES (?,?,?,?)",
+                                self.project_id, task, step, saved)
+                elif previous["decision"] != saved:
+                    raise StoreError("A saved loop decision step is immutable.")
+            for spec, files in stage:
+                if spec.task != task:
+                    raise StoreError("Staged job specifications must use the loop task identifier.")
+                prepared = self._prepare_in_transaction(db, spec)
+                job = self._frozen_job(db, prepared["job_id"], prepared["input_sha256"])
+                if self._loop_job_task(db, prepared["job_id"]) not in (None, task):
+                    raise StoreError("The staged job already belongs to another research loop.")
+                if self._loop_job_task(db, prepared["job_id"]) is None:
+                    self._query(db, "INSERT INTO fse_loop_jobs(project_id, task, job_id) VALUES (?,?,?)",
+                                self.project_id, task, prepared["job_id"])
+                if job["state"] == "prepared":
+                    self._save_inputs(db, job, files)
+                else:
+                    self._verify_archived_inputs(db, job)
+            for job_id in admit:
+                membership = self._loop_job_task(db, job_id)
+                job = self._job(db, job_id, include_spec=True)
+                if membership != task or job["state"] != "prepared" or self._profile(db, job_id) is not None:
+                    raise StoreError("Only an unqueued prepared job belonging to this loop can be admitted.")
+                self._verify_archived_inputs(db, job)
+                self._query(db, "INSERT INTO fse_queue(project_id, job_id, profile, queue_order) VALUES (?,?,?,?)",
+                            self.project_id, job_id, profile, cursor)
+                self._job_state(db, cursor, job_id, "queued")
+                cursor += 1
+            self._query(db, "UPDATE fse_loops SET revision=revision+1, state=?, record=? "
+                            "WHERE project_id=? AND task=? AND revision=?",
+                        record["state"], encoded, self.project_id, task, revision)
+        return {**parse_json(encoded), "revision": revision + 1}
+
+    def loop_history(self, task: str) -> list[dict[str, Any]]:
+        identifier(task, "task")
+        with self._connection() as db:
+            self._loop_schema(db)
+            rows = self._query(db, "SELECT step, decision FROM fse_loop_decisions "
+                               "WHERE project_id=? AND task=? ORDER BY step", self.project_id, task)
+            return [{"step": int(row["step"]), "decision": parse_json(row["decision"])} for row in rows]
 
     def tasks(self, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         self._validate_page(limit, offset)
@@ -371,6 +644,8 @@ class Store:
             ).fetchone()
             if record is None:
                 raise StoreError("Task not found in this project.")
+            if digest(record["contract"]) != record["contract_sha256"]:
+                raise StoreError("Stored task contract failed SHA-256 verification.")
             jobs = self._query(
                 db, f"SELECT {JOB_FIELDS} FROM fse_jobs WHERE project_id=? AND task=? ORDER BY iteration",
                 self.project_id, task,
@@ -383,6 +658,8 @@ class Store:
             self._check(db)
             record = dict(self._job(db, job_id, include_spec))
             if include_spec:
+                if digest(record["spec"]) != record["input_sha256"]:
+                    raise StoreError("Frozen specification failed SHA-256 verification.")
                 record["spec"] = parse_json(record["spec"])
             return record
 
@@ -472,7 +749,7 @@ class Store:
                 if current["schema_version"] >= DISPATCH_SCHEMA_VERSION:
                     self._query(db, "UPDATE fse_dispatch SET launched=1 WHERE project_id=? AND job_id=? AND stage=?",
                                 self.project_id, job_id, stage)
-                if current["schema_version"] >= SCHEMA_VERSION and process_id is not None:
+                if current["schema_version"] >= LEASE_SCHEMA_VERSION and process_id is not None:
                     self._query(db, "INSERT INTO fse_leases(project_id, job_id, stage, lease_id, process_id, expires_epoch) "
                                     "VALUES (?,?,?,?,?,?)", self.project_id, job_id, stage, str(uuid4()), process_id,
                                 _lease_now() + LEASE_SECONDS)
@@ -481,7 +758,7 @@ class Store:
 
     def launch_lease(self, job_id: str, stage: str, binding: tuple[str, str]) -> DispatchLease | None:
         with self._connection() as db:
-            if self._check(db)["schema_version"] < SCHEMA_VERSION:
+            if self._check(db)["schema_version"] < LEASE_SCHEMA_VERSION:
                 return None
             row = self._query(db, "SELECT l.lease_id, l.process_id, l.expires_epoch FROM fse_leases l "
                                   "JOIN fse_dispatch d ON l.project_id=d.project_id AND l.job_id=d.job_id AND l.stage=d.stage "
@@ -500,7 +777,7 @@ class Store:
                                 "AND lease_id=?", _lease_now() + LEASE_SECONDS, self.project_id, job_id, stage, lease_id)
 
     def _check_expired_lease(self, db: Any, job_id: str, stage: str, lease_id: str) -> None:
-        if self._check(db)["schema_version"] < SCHEMA_VERSION:
+        if self._check(db)["schema_version"] < LEASE_SCHEMA_VERSION:
             raise StoreError("This attempt has no recoverable process lease.")
         row = self._query(db, "SELECT expires_epoch FROM fse_leases WHERE project_id=? AND job_id=? "
                               "AND stage=? AND lease_id=?", self.project_id, job_id, stage, lease_id).fetchone()
@@ -512,6 +789,8 @@ class Store:
         with self._connection(write=True) as db:
             cursor = self._execution_schema(db, write=True) + 1
             job = self._frozen_job(db, job_id, input_sha256)
+            if self._is_loop_member(db, job_id):
+                raise StoreError("Loop-owned jobs must be claimed through their admitted worker queue.")
             if job["state"] != "prepared":
                 return False
             self._save_inputs(db, job, files)
@@ -537,6 +816,8 @@ class Store:
             current = self._profile(db, job_id)
             if current == profile:
                 return {"job_id": job_id, "state": job["state"], "profile": profile, "reused": True}
+            if self._is_loop_member(db, job_id):
+                raise StoreError("A prepared loop job can only enter its queue through loop_update admission.")
             if current is not None or job["state"] != "prepared":
                 raise StoreError("The job already belongs to an execution route.")
             self._save_inputs(db, job, files)
@@ -554,6 +835,11 @@ class Store:
                 raise StoreError("The job belongs to a different worker profile.")
             if job["state"] != "queued":
                 return False
+            if self._is_loop_member(db, job_id):
+                loop_task = self._loop_job_task(db, job_id)
+                loop = self._loop_row(db, loop_task) if loop_task is not None else None
+                if loop is None or loop["state"] in {"paused", "completed", "budget_exhausted"}:
+                    return False
             active = self._query(db, "SELECT 1 FROM fse_queue q JOIN fse_jobs j "
                                  "ON q.project_id=j.project_id AND q.job_id=j.job_id "
                                  "WHERE q.project_id=? AND q.profile=? AND j.state='claimed' LIMIT 1",
@@ -567,15 +853,26 @@ class Store:
     def next_queued(self, profile: str, *, analysis: bool = False) -> str | None:
         with self._connection() as db:
             self._execution_schema(db, worker=True)
+            loops_ready = self._check(db)["schema_version"] >= LOOP_SCHEMA_VERSION
             sql = ("SELECT q.job_id FROM fse_queue q JOIN fse_jobs j "
                    "ON q.project_id=j.project_id AND q.job_id=j.job_id ")
             if analysis:
-                sql += ("LEFT JOIN fse_auto_analysis a ON q.project_id=a.project_id AND q.job_id=a.job_id "
-                        "WHERE q.project_id=? AND q.profile=? AND j.state='completed' "
-                        "AND (a.state IS NULL OR a.state='claimed') ORDER BY q.queue_order LIMIT 1")
+                sql += "LEFT JOIN fse_auto_analysis a ON q.project_id=a.project_id AND q.job_id=a.job_id "
+                if loops_ready:
+                    sql += "LEFT JOIN fse_loop_jobs lj ON q.project_id=lj.project_id AND q.job_id=lj.job_id "
+                sql += "WHERE q.project_id=? AND q.profile=? AND j.state='completed' "
+                if loops_ready:
+                    sql += "AND lj.job_id IS NULL "
+                sql += "AND (a.state IS NULL OR a.state='claimed') ORDER BY q.queue_order LIMIT 1"
             else:
                 sql += ("WHERE q.project_id=? AND q.profile=? AND j.state IN ('queued','claimed') "
-                        "ORDER BY CASE WHEN j.state='claimed' THEN 0 ELSE 1 END, q.queue_order LIMIT 1")
+                        )
+                if loops_ready:
+                    sql += ("AND (j.state='claimed' OR NOT EXISTS (SELECT 1 FROM fse_loop_jobs lj "
+                            "JOIN fse_loops l ON l.project_id=lj.project_id AND l.task=lj.task "
+                            "WHERE lj.project_id=q.project_id AND lj.job_id=q.job_id "
+                            "AND l.state IN ('paused','completed','budget_exhausted'))) ")
+                sql += "ORDER BY CASE WHEN j.state='claimed' THEN 0 ELSE 1 END, q.queue_order LIMIT 1"
             row = self._query(db, sql, self.project_id, profile).fetchone()
             return str(row["job_id"]) if row is not None else None
 
@@ -667,22 +964,39 @@ class Store:
                            self.project_id, job_id).fetchone()
 
     def claim_auto_analysis(self, job_id: str, profile: str, recipe_sha256: str, *,
-                            workspace_sha256: str | None = None) -> dict[str, Any]:
+                            workspace_sha256: str | None = None, retry_interrupted: bool = False) -> dict[str, Any]:
         with self._connection(write=True) as db:
             cursor = self._execution_schema(db, write=True, worker=True) + 1
-            if self._profile(db, job_id) != profile:
+            route = self._profile(db, job_id)
+            loop_task = self._loop_job_task(db, job_id) if self._check(db)["schema_version"] >= LOOP_SCHEMA_VERSION else None
+            loop = self._loop_row(db, loop_task) if loop_task is not None else None
+            if route != profile and not (loop is not None and loop["profile"] == profile):
                 raise StoreError("Only the configured worker route can claim automatic analysis.")
             result = self._result(db, job_id)
             if result is None or result["validated"] is not True or result["state"] != "completed":
                 raise StoreError("Automatic analysis requires a verified completed result.")
             existing = self._analysis_attempt(db, job_id)
+            retry = False
             if existing is not None:
                 if existing["result_sha256"] != result["result_sha256"]:
                     raise StoreError("The automatic analysis belongs to another result.")
                 if existing["state"] == "claimed" and existing["recipe_sha256"] != recipe_sha256:
                     raise StoreError("Restore the claimed analysis recipe before reconciling this attempt.")
-                return {**dict(existing), "acquired": False}
+                retry = (retry_interrupted and loop is not None and loop["state"] == "active"
+                         and workspace_sha256 is not None and existing["state"] == "failed"
+                         and existing["failure"] == "worker_interrupted" and existing["recipe_sha256"] == recipe_sha256)
+                if not retry:
+                    return {**dict(existing), "acquired": False}
+            if loop is not None and loop["state"] in {"paused", "completed", "budget_exhausted"}:
+                raise StoreError("This research loop cannot start new automatic analysis in its current state.")
             attempt_id = str(uuid4())
+            if retry:
+                # The previous lease was verified exited before it could be marked interrupted.
+                for table in ("fse_leases", "fse_dispatch"):
+                    self._query(db, f"DELETE FROM {table} WHERE project_id=? AND job_id=? AND stage='analysis'",
+                                self.project_id, job_id)
+                self._query(db, "DELETE FROM fse_auto_analysis WHERE project_id=? AND job_id=?",
+                            self.project_id, job_id)
             self._query(db, "INSERT INTO fse_auto_analysis "
                         "(project_id, job_id, attempt_id, result_sha256, recipe_sha256, state) "
                         "VALUES (?,?,?,?,?,'claimed')",

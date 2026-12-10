@@ -40,7 +40,8 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 await client.initialize()
                 tools = (await client.list_tools()).tools
                 self.assertEqual({item.name for item in tools},
-                                 {"health", "task_list", "task_get", "job_get", "events", "job_result", "archive_list"})
+                                 {"health", "task_list", "task_get", "job_get", "events", "job_result", "archive_list",
+                                  "loop_get"})
                 self.assertTrue(all(item.annotations.readOnlyHint for item in tools))
                 self.assertTrue((await client.call_tool("health")).structuredContent["ready"])
                 self.assertEqual((await client.call_tool("task_list")).structuredContent["tasks"][0]["iterations"], 1)
@@ -58,3 +59,5 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.structuredContent["state"], "prepared")
                 archive = await client.call_tool("archive_list", {"job_id": prepared["job_id"]})
                 self.assertEqual(archive.structuredContent["artifacts"], [])
+                missing_loop = await client.call_tool("loop_get", {"task": "experiment"})
+                self.assertTrue(missing_loop.isError)

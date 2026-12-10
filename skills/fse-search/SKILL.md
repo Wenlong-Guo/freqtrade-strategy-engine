@@ -1,26 +1,38 @@
 ---
 name: fse-search
-description: Plan a Freqtrade indicator or parameter search. Use the strategy project's evidence and objectives to define valid parameter ranges, budget a grid or native Hyperopt run, and hand off candidates for retest.
+description: Plan and reconcile a bounded indicator or parameter search using training evidence and immutable input identities.
 ---
 
-# Indicator Rule Search
+# Indicator Search
 
-Use this skill from `$fse` or `$fse-loop` after a baseline review identifies a mechanism worth testing. Read the task with `fse status --task TASK` or MCP `task_get`. Freeze the plan and input hashes with `fse prepare`. Use `$fse-loop` to run fixed-parameter backtests or queue a native `hyperopt` job on the strategy project's approved executor.
+Use this skill after a baseline review identifies a testable mechanism. The installed `fse search` interface plans and freezes bounded searches, emits legal grid points, and reconciles stored jobs or normalized native receipts. Execution, Store authorization, and project input access stay with the trusted FSE host.
 
-## Explain the baseline
+## Work sequence
 
-1. Recover the baseline, effective parameters, data identity and evidence relevant to the hypothesis. Use the strategy project's objective, eligibility criteria and evaluation method.
-2. Form testable predictions before selecting indicators. Describe what each indicator adds, where it could fail and what would falsify the rule. Use features available at the decision timestamp.
+1. Explain the baseline mechanism, entry/exit behavior, effective parameters, costs, capacity, and training window. Form a falsifiable hypothesis from both positive and negative training examples. Net outcomes are labels, never decision-time features. If either class or source identity is missing, report insufficient evidence and do not freeze.
+2. Register indicator alternatives in slots. A slot is mutually exclusive by construction; mark it optional to include the disabled alternative. Add `requires` or `excludes` constraints for conditional combinations. Register only supported AND/OR structures, finite parameter domains or explicit valid points, units, timeframe, comparison form, and interval endpoint convention. Periods are positive integers and interval bounds require lower < upper.
+3. Count legal, deduplicated parameter points per structure and budget each structure × training fold × seed. Use ordinary grid budgets for pointwise native backtests. Use positive Hyperopt epochs only when evidence supports feedback search; freeze the actual engine version, sampler, loss, seed, startup trials, worker count, stopping rule and optional native `spaces`. Record fold timeranges where known. Aggregate budget caps, prior coverage and in-flight work determine remaining capacity.
+4. Freeze the full plan against SHA-256 input identities. The host retains the manifest digest outside model-controlled workspace. A changed strategy, configuration, parameters, data, fold, or seed requires a new freeze. `all` coverage must budget every valid structure/fold/seed; `selected` coverage makes omitted scope explicit.
+5. Use `fse search grid` to emit normalized, deterministic legal points and route one point per ordinary native backtest. Reconcile native receipts against the frozen run keys. Count retries with the same native job identity once; reject conflicting receipt identities, changed inputs, unverified evidence and any holdout-scoped search evidence. Record not-admitted and `not_run` work with reasons. Reconciliation does not select or adopt a candidate.
+6. Hand off the search accounting and proposed candidate to the parent research loop for ordinary baseline comparison, ablation, neighborhood checks and time validation. Keep final holdout sealed for release review.
 
-## Freeze the effective search space and budget
+## Callable API
 
-1. List indicator options, periods, units, comparison directions, thresholds, and whether each condition can be disabled. State which options are mutually exclusive and which can combine. Enumerate the chosen AND/OR structures. Define crossing and persistence against closed candles. Enforce valid parameter domains, including ordered interval bounds.
-2. Count distinct legal parameter points for the declared search scope. Record the selected coverage and budget. Use a complete grid where practical and native Hyperopt for larger spaces with adequate training evidence. Track folds and seeds where the project uses them.
-3. For native Hyperopt, freeze the actual Freqtrade version, sampler, search spaces, loss, seed, startup trials, workers, epoch budget and stopping rules. When using TPE, check the number of completed feedback batches. Validate that indicator parameters affect the evaluated indicators and orders. Count grid evaluations and Hyperopt epochs separately.
-4. Freeze the plan against the candidate, exact configuration and training input hashes. Check validated prior runs and in-flight jobs before allocating new budget. Use the executor's stable job key to resume. Record missing runtime capability, authorization or budget as an unexecuted item.
+```python
+from fse.search import plan_search, freeze_search_budget, reconcile_search
 
-## Reconcile and hand off
+draft = plan_search(spec)                       # enumerated catalog and budget counts
+frozen = freeze_search_budget(spec, input_hashes)  # {manifest, manifest_sha256}
+report = reconcile_search(frozen, receipts)     # per-run accounting and handoff
+```
 
-Compare planned, admitted and executed work. Deduplicate retries by native job identity. Reconcile exit receipts, completed evaluations, distinct parameter points and coverage gaps.
+The Python planning, freezing, grid and reconciliation functions use only the Python 3.11 standard library. Installed CLI commands are:
 
-Record the selected candidates and freeze their implementation and parameters. Compare them to the baseline under the same inputs and costs. Use the project's validation plan for robustness and reserve any final holdout for `$fse-release`.
+```text
+fse search plan --file SPEC
+fse search freeze --file FREEZE_REQUEST
+fse search grid --file FROZEN --run KEY
+fse search reconcile --file RECONCILE_REQUEST
+```
+
+See [the spec, CLI and native bridge contract](references/spec-and-accounting.md) for request JSON, normalized grid points, native receipts and role bindings. See [evidence and handoff](references/evidence-and-handoff.md) for evidence boundaries.

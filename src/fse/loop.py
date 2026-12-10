@@ -1,0 +1,482 @@
+"""Resume project-authorized research waves through the native job queue."""
+
+from __future__ import annotations
+
+import tempfile
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+from .analysis_runner import MAX_REQUEST_BYTES, _command
+from .execution import _frozen_files, run_backtest, verify_archive
+from .loop_history import verify_external
+from .spec import (
+    DIGEST,
+    MAX_SPEC_BYTES,
+    Spec,
+    ValidationError,
+    digest,
+    encode_json,
+    exact_object,
+    identifier,
+    parse_json,
+    validate_candidate,
+    validate_contract,
+)
+from .store import Store
+
+if TYPE_CHECKING:
+    from .worker import WorkerSettings
+
+BUDGET = ("jobs", "hyperopt_epochs", "new_candidates")
+TERMINAL = {"completed", "failed"}
+START_FIELDS = ("schema_version", "task", "version", "budget")
+EXTERNAL_FIELDS = ("external", "contract", "candidate", "hypothesis")
+
+
+def _text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 4000 or "\0" in value:
+        raise ValidationError(f"{name} must be nonempty text of at most 4000 characters.")
+    return value
+
+
+def _remaining(record: dict[str, Any]) -> dict[str, int]:
+    budget, spent = record["budget"], record["spent"]
+    return {key: budget[key] - spent[key] for key in BUDGET}
+
+
+def _input(raw: bytes) -> dict[str, Any]:
+    if len(raw) > MAX_SPEC_BYTES:
+        raise ValidationError("Loop input exceeds 256 KiB.")
+    data = parse_json(raw)
+    external = isinstance(data, dict) and "external" in data
+    exact_object(data, *START_FIELDS, *(EXTERNAL_FIELDS if external else ("jobs",)))
+    if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+        raise ValidationError("Unsupported loop schema_version.")
+    identifier(data["task"], "loop task")
+    _text(data["version"], "version")
+    budget = exact_object(data["budget"], *BUDGET)
+    limits = dict(zip(BUDGET, (1000, 2**31 - 1, 1000), strict=True))
+    if any(type(value) is not int or not 0 <= value <= limits[key] for key, value in budget.items()):
+        raise ValidationError("Loop budgets must be nonnegative integers within supported limits.")
+    return data
+
+
+def _job(store: Store, ref: dict[str, Any], task: str, version: str) -> dict[str, Any]:
+    job = store.job(ref["job_id"], include_spec=True)
+    if (
+        job["task"] != task or job["spec"]["candidate"]["version"] != version
+        or job["input_sha256"] != ref["input_sha256"]
+    ):
+        raise ValidationError("The archived job does not match the loop task, version and input hash.")
+    return job
+
+
+def _verified_result(store: Store, job: dict[str, Any]) -> dict[str, Any]:
+    result = store.result(job["job_id"])
+    if (
+        result["job_id"] != job["job_id"] or result["input_sha256"] != job["input_sha256"]
+        or result["state"] != job["state"] or (job["state"] == "completed" and result.get("validated") is not True)
+        or "result_sha256" not in result
+    ):
+        raise ValidationError("The archived result does not match its frozen job.")
+    verify_archive(store, job["job_id"])
+    return result
+
+
+def _analysis(store: Store, job_id: str, result: dict[str, Any], ref: dict[str, Any]) -> dict[str, Any] | None:
+    attempt = result.get("automatic_analysis", {})
+    reports = result["analyses"]
+    selected = ref.get("analysis_id") or attempt.get("analysis_id") or (reports[0]["analysis_id"] if reports else None)
+    if selected is None:
+        return None
+    report = store.analysis(job_id, selected)["report"]
+    if report["input_sha256"] != result["input_sha256"] or report["result_sha256"] != result["result_sha256"]:
+        raise ValidationError("The archived analysis does not match its frozen job and result.")
+    return {"analysis_id": selected, "report": report}
+
+
+def _local_anchor(store: Store, data: dict[str, Any], *, latest: bool) -> dict[str, Any]:
+    refs = data["jobs"]
+    if not isinstance(refs, list) or not refs or len(refs) > 1000:
+        raise ValidationError("Select the original job identities to resume.")
+    for ref in refs:
+        exact_object(ref, "job_id", "input_sha256",
+                     *(("analysis_id",) if isinstance(ref, dict) and "analysis_id" in ref else ()))
+        _text(ref["job_id"], "job ID")
+        if any(not isinstance(ref[key], str) or not DIGEST.fullmatch(ref[key]) for key in ref if key != "job_id"):
+            raise ValidationError("Job and analysis bindings require SHA-256 digests.")
+    task = store.task(data["task"])
+    jobs = [_job(store, ref, data["task"], data["version"]) for ref in refs]
+    source = jobs[-1]["spec"]
+    selected = [job["iteration"] for job in jobs]
+    if selected != list(range(selected[0], selected[0] + len(selected))) or (
+        latest and selected[-1] != task["jobs"][-1]["iteration"]
+    ):
+        raise ValidationError("Resume the most recent jobs in their original iteration order.")
+    if any(job["spec"]["candidate"] != source["candidate"] for job in jobs):
+        raise ValidationError("The selected jobs must belong to one frozen candidate.")
+    for ref, job in zip(refs, jobs, strict=True):
+        if job["state"] in TERMINAL:
+            _analysis(store, job["job_id"], _verified_result(store, job), ref)
+        elif "analysis_id" in ref:
+            raise ValidationError("Only a terminal job can have a saved analysis.")
+    previous = task["jobs"][:selected[0] - 1]
+    previous_versions = [store.job(item["job_id"], include_spec=True)["spec"]["candidate"]["version"] for item in previous]
+    return {
+        "contract": task["contract"], "candidate": source["candidate"], "hypothesis": source["hypothesis"],
+        "next_iteration": jobs[-1]["iteration"] + 1, "jobs": refs,
+        "versions": list(dict.fromkeys([*previous_versions, data["version"]])),
+        "prior_jobs": [{"job_id": item["job_id"], "input_sha256": item["input_sha256"]} for item in previous],
+    }
+
+
+def _anchor(root: Path, data: dict[str, Any], store: Store | None, *, latest: bool = True) -> dict[str, Any]:
+    if "external" not in data:
+        if store is None:
+            raise ValidationError("An FSE store is required to check local job identities.")
+        return _local_anchor(store, data, latest=latest)
+    external = verify_external(root, data["external"])
+    contract = validate_contract(data["contract"])
+    candidate = validate_candidate(data["candidate"])
+    if contract["task"] != data["task"] or external["source"]["version"] != data["version"] or candidate["version"] != data["version"]:
+        raise ValidationError("The loop task or candidate version differs from the historical binding.")
+    return {
+        "contract": contract, "candidate": candidate, "hypothesis": _text(data["hypothesis"], "hypothesis"),
+        "next_iteration": 1, "jobs": [], "versions": [data["version"]], "prior_jobs": [],
+        "external": external["source"],
+    }
+
+
+def preflight(root: Path, raw: bytes, store: Store | None = None, *, external_only: bool = False) -> dict[str, Any]:
+    if external_only:
+        if len(raw) > MAX_SPEC_BYTES:
+            raise ValidationError("External evidence reference exceeds 256 KiB.")
+        checked = verify_external(root, parse_json(raw))
+        return {"verified": True, "read_only": True, "source": checked["source"]}
+    data = _input(raw)
+    anchor = _anchor(root, data, store, latest=False)
+    return {"verified": True, "read_only": True, "task": data["task"], "version": data["version"],
+            "jobs": anchor["jobs"], "source": anchor.get("external"), "budget": data["budget"]}
+
+
+def _cost(execution: dict[str, Any]) -> int:
+    if execution["kind"] != "hyperopt":
+        return 0
+    epochs = execution["options"].get("epochs")
+    if type(epochs) is not int or not 1 <= epochs < 2**31:
+        raise ValidationError("A Hyperopt job needs a positive frozen epoch count.")
+    return epochs
+
+
+def _archive_inputs(root: Path, spec: dict[str, Any]) -> dict[str, bytes]:
+    return {f"inputs/{name}": data for name, data in _frozen_files(root, spec).items()}
+
+
+def start_loop(store: Store, settings: WorkerSettings, raw: bytes) -> dict[str, Any]:
+    data = _input(raw)
+    recipe = _recipe(settings)
+    assert settings.continuation is not None
+    start_sha = digest(encode_json([data, settings.profile, recipe]))
+    existing = store.loop_get(data["task"])
+    if existing is not None:
+        if existing["start_sha256"] != start_sha:
+            raise ValidationError("This task already has a loop with a different frozen authorization.")
+        return loop_status(store, data["task"])
+    anchor = _anchor(store.project.root, data, store)
+    external = anchor.pop("external", None)
+    identity = ["fse", data["task"]] if external is None else [external["provider"], external["task_id"]]
+    spent = dict.fromkeys(BUDGET, 0)
+    bindings: list[tuple[str, str, Mapping[str, bytes] | None]] = []
+    for ref in anchor["jobs"]:
+        job = _job(store, ref, data["task"], data["version"])
+        files = None
+        if job["state"] == "prepared":
+            spent["jobs"] += 1
+            spent["hyperopt_epochs"] += _cost(job["spec"]["execution"])
+            files = _archive_inputs(store.project.root, job["spec"])
+        bindings.append((job["job_id"], job["input_sha256"], files))
+    if any(spent[key] > data["budget"][key] for key in BUDGET):
+        raise ValidationError("The prepared starting jobs exceed the authorized budget.")
+    store.loop_register({
+        **anchor, "task": data["task"], "profile": settings.profile, "state": "active",
+        "anchor_sha256": digest(encode_json(identity)), "start_sha256": start_sha,
+        "recipe_sha256": recipe, "require_analysis": settings.continuation["require_analysis"],
+        "budget": data["budget"], "spent": spent,
+        "source": external, "step": 0, "pending": None, "decision": None, "claim": None,
+        "request": None, "pause_reason": None,
+    }, bindings)
+    return loop_status(store, data["task"])
+
+
+def _recipe(settings: WorkerSettings) -> str:
+    if settings.continuation is None:
+        raise ValidationError("Configure the project continuation command in .fse/worker.json.")
+    return digest(encode_json({"continuation": settings.continuation, "analysis": settings.analysis,
+                               "executable": settings.executable, "runner": settings.runner,
+                               "runner_reconciles": settings.runner_reconciles}))
+
+
+def loop_status(store: Store, task: str) -> dict[str, Any]:
+    record = store.loop_get(task)
+    if record is None:
+        raise ValidationError("No research loop is registered for this task.")
+    jobs = [{**ref, "state": store.job(ref["job_id"])["state"]} for ref in record["jobs"]]
+    phase, next_action = record["state"], None
+    if phase == "active":
+        if record["pending"] is not None:
+            phase, next_action = "decision_saved", "submit"
+        elif any(job["state"] not in TERMINAL for job in jobs):
+            phase, next_action = "awaiting_native", "reconcile_native"
+        elif record["claim"] and record["claim"]["expires"] > int(time.time()):
+            phase, next_action = "deciding", "save_decision"
+        else:
+            phase, next_action = "awaiting_decision", "read_analysis_and_decide"
+            for job in jobs:
+                if record["require_analysis"] and job["state"] == "completed" and not store.result(job["job_id"])["analyses"]:
+                    phase, next_action = "awaiting_analysis", "read_analysis_and_decide"
+                    break
+    public = ("task", "profile", "state", "source", "candidate", "hypothesis", "step", "spent", "budget",
+              "revision", "decision", "pending", "pause_reason")
+    return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
+            "budget_remaining": _remaining(record)}
+
+
+def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: str | None) -> dict[str, Any]:
+    while True:
+        record = store.loop_get(task)
+        if record is None:
+            raise ValidationError("No research loop is registered for this task.")
+        if settings is not None:
+            if record["state"] not in {"paused", "active"}:
+                raise ValidationError("Only an active or paused research loop can be resumed.")
+            if settings.profile != record["profile"] or _recipe(settings) != record["recipe_sha256"]:
+                raise ValidationError("Restore the originally authorized worker settings before resuming.")
+            _evidence_identity(store, record)
+            if record["state"] == "active":
+                break
+            updates = {"state": "active", "pause_reason": None, "claim": None}
+        else:
+            if record["state"] == "paused":
+                break
+            if record["state"] != "active":
+                raise ValidationError("Only an active research loop can be paused.")
+            updates = {"state": "paused", "pause_reason": _text(reason or "user_paused", "pause reason"), "claim": None}
+        if store.loop_update(task, record["revision"], {**record, **updates}) is not None:
+            break
+    return loop_status(store, task)
+
+
+def _evidence_identity(store: Store, record: dict[str, Any]) -> None:
+    if record["source"] is not None:
+        verify_external(store.project.root, record["source"])
+    for ref in record["jobs"]:
+        job = _job(store, ref, record["task"], record["candidate"]["version"])
+        if job["state"] in TERMINAL:
+            _analysis(store, job["job_id"], _verified_result(store, job), ref)
+
+
+def _request(store: Store, record: dict[str, Any], settings: WorkerSettings) -> dict[str, Any] | None:
+    from .worker import _analyze
+
+    evidence: list[dict[str, Any]] = []
+    status = None
+    if record["source"] is not None and not record["jobs"]:
+        external = verify_external(store.project.root, record["source"])
+        evidence = external["evidence"]
+        status = external["verdict"]
+    for ref in record["jobs"]:
+        job = _job(store, ref, record["task"], record["candidate"]["version"])
+        if job["state"] not in TERMINAL:
+            return None
+        result = _verified_result(store, job)
+        analysis = _analysis(store, job["job_id"], result, ref)
+        if job["state"] == "completed" and analysis is None:
+            if settings.analysis is not None:
+                attempt = _analyze(store, settings.profile, job["job_id"], settings.analysis, retry_interrupted=True)
+                if attempt["analysis_state"] == "claimed" or attempt.get("analysis_failure") == "worker_interrupted":
+                    return None
+                analysis = _analysis(store, job["job_id"], store.result(job["job_id"]), ref)
+            if analysis is None and record["require_analysis"]:
+                raise ValidationError("The loop requires a verified analysis. Attach it and resume.")
+        evidence.append({
+            **ref, "state": job["state"], "spec": job["spec"], "result_sha256": result["result_sha256"],
+            "native": result["native"], "analysis": analysis, "artifacts": store.archive(job["job_id"]),
+        })
+    payload = {
+        "schema_version": 1, "task": record["task"], "step": record["step"],
+        "project_id": store.project_id, "anchor_sha256": record["anchor_sha256"],
+        "contract": record["contract"], "candidate": record["candidate"], "hypothesis": record["hypothesis"],
+        "budget_remaining": _remaining(record), "evidence": evidence, "prior_jobs": record["prior_jobs"],
+        "previous_decision": record["decision"], "historical_verdict": status, "historical_source": record["source"],
+    }
+    return {**payload, "request_sha256": digest(encode_json(payload))}
+
+
+def _decision(raw: bytes, request: dict[str, Any]) -> dict[str, Any]:
+    response = parse_json(raw)
+    action = response.get("action") if isinstance(response, dict) else None
+    if action not in ("controls", "next", "complete", "pause"):
+        raise ValidationError("The project handler must choose controls, next, complete or pause.")
+    exact_object(response, "schema_version", "request_sha256", "verdict", "action", "reason",
+                 *(("jobs",) if action in ("controls", "next") else ()),
+                 *(("candidate", "hypothesis") if action == "next" else ()))
+    if (type(response["schema_version"]) is not int or response["schema_version"] != 1
+            or response["request_sha256"] != request["request_sha256"]):
+        raise ValidationError("The continuation decision belongs to a different request.")
+    for key in ("reason", "verdict"):
+        _text(response[key], key)
+    return response
+
+
+def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any], response: dict[str, Any]) -> None:
+    action = response["action"]
+    decision = {key: response[key] for key in ("request_sha256", "verdict", "action", "reason")}
+    decision["evidence"] = [
+        {key: ref[key] for key in ("job_id", "input_sha256", "result_sha256", "result", "receipt") if key in ref}
+        | ({"analysis": ref["analysis"].get("analysis_id", ref.get("analysis_ref"))} if ref.get("analysis") else {})
+        for ref in request["evidence"]
+    ]
+    if request["historical_verdict"] is not None:
+        decision["historical_verdict"] = request["historical_verdict"]
+    updated = {**record, "claim": None, "request": None, "decision": decision}
+    staged: list[tuple[Spec, Mapping[str, bytes]]] = []
+    if action == "complete":
+        updated.update(state="completed")
+    elif action == "pause":
+        updated.update(state="paused", pause_reason=response["reason"], step=record["step"] + 1)
+    else:
+        jobs = response["jobs"]
+        if not isinstance(jobs, list) or not 1 <= len(jobs) <= 1000:
+            raise ValidationError("Work decisions need a nonempty list of native job specifications.")
+        for item in jobs:
+            exact_object(item, "execution", "inputs",
+                         *(("parameters",) if isinstance(item, dict) and "parameters" in item else ()))
+            exact_object(item["execution"], "kind", "engine", "options")
+            if not isinstance(item["execution"]["options"], dict):
+                raise ValidationError("Native execution options must be an object.")
+        candidate, hypothesis = record["candidate"], record["hypothesis"]
+        if action == "next":
+            candidate = validate_candidate(response["candidate"])
+            hypothesis = _text(response["hypothesis"], "hypothesis")
+            if candidate["version"] in record["versions"] or hypothesis.strip() == record["hypothesis"].strip():
+                raise ValidationError("A next candidate requires a new version and hypothesis.")
+        cost = {"jobs": len(jobs), "new_candidates": int(action == "next"),
+                "hyperopt_epochs": sum(_cost(item["execution"]) for item in jobs)}
+        remaining = _remaining(record)
+        fits_iterations = record["next_iteration"] + len(jobs) - 1 <= record["contract"]["loop"]["max_iterations"]
+        if not fits_iterations or any(cost[key] > remaining[key] for key in BUDGET):
+            updated.update(state="budget_exhausted", pause_reason="requested_work_exceeds_remaining_budget")
+            decision["requested_budget"] = cost
+        else:
+            refs = []
+            identities = set()
+            for index, item in enumerate(jobs, start=record["next_iteration"]):
+                job_candidate = {**candidate, "parameters": item.get("parameters", candidate["parameters"])}
+                snapshot = {**record["contract"], "execution": item["execution"], "inputs": item["inputs"],
+                            "iteration": index, "candidate": job_candidate, "hypothesis": hypothesis}
+                spec = Spec.freeze(encode_json(snapshot).encode("ascii"), store.project.root)
+                frozen = parse_json(spec.snapshot)
+                identity = digest(encode_json([frozen["candidate"], frozen["execution"], frozen["inputs"]]))
+                if identity in identities:
+                    raise ValidationError("The decision repeats a native job within one wave.")
+                identities.add(identity)
+                staged.append((spec, _archive_inputs(store.project.root, frozen)))
+                refs.append(store.job_identity(spec))
+            decision.update(candidate=candidate, hypothesis=hypothesis, jobs=refs, cost=cost)
+            updated["pending"] = {"jobs": refs, "cost": cost, "candidate": candidate, "hypothesis": hypothesis}
+    store.loop_update(record["task"], record["revision"], updated, decision=(record["step"], decision), stage=staged)
+
+
+def _admit(store: Store, record: dict[str, Any]) -> None:
+    pending = record["pending"]
+    jobs = pending["jobs"]
+    earlier = record["jobs"] or (record["source"]["jobs"] if record["source"] is not None else [])
+    store.loop_update(record["task"], record["revision"], {
+        **record, "pending": None, "jobs": jobs, "step": record["step"] + 1,
+        "next_iteration": jobs[-1]["iteration"] + 1, "candidate": pending["candidate"],
+        "hypothesis": pending["hypothesis"], "prior_jobs": [*record["prior_jobs"], *earlier],
+        "versions": list(dict.fromkeys([*record["versions"], pending["candidate"]["version"]])),
+        "spent": {key: record["spent"][key] + pending["cost"][key] for key in BUDGET},
+    }, admit=[job["job_id"] for job in jobs])
+
+
+def _tick(store: Store, record: dict[str, Any], settings: WorkerSettings) -> None:
+    if _recipe(settings) != record["recipe_sha256"]:
+        raise ValidationError("Restore the originally authorized continuation and worker settings.")
+    if record["pending"] is not None:
+        _admit(store, record)
+        return
+    assert settings.continuation is not None
+    now = int(time.time())
+    if record["claim"] and record["claim"]["expires"] > now:
+        return
+    request = record["request"] or _request(store, record, settings)
+    if request is None:
+        return
+    payload = encode_json(request).encode("ascii")
+    if len(payload) > MAX_REQUEST_BYTES:
+        raise ValidationError("Continuation request exceeds 512 KiB. Limit the jobs or evidence per wave.")
+    deadline = settings.continuation["timeout_seconds"]
+    claimed = store.loop_update(record["task"], record["revision"], {
+        **record, "claim": {"id": str(uuid4()), "expires": now + deadline + 30}, "request": request,
+    })
+    if claimed is None:
+        return
+    try:
+        with tempfile.TemporaryDirectory(prefix="fse-decision-") as directory:
+            work = Path(directory)
+            (work / "request.json").write_bytes(payload)
+            raw, failure = _command(work, settings.continuation["argv"], deadline, cwd=store.project.root)
+        if raw is None:
+            raise ValidationError(f"Project continuation failed ({failure}).")
+        _save_decision(store, claimed, request, _decision(raw, request))
+    except KeyboardInterrupt:
+        store.loop_update(claimed["task"], claimed["revision"], {**claimed, "claim": None})
+        raise
+    except (ValidationError, OSError) as exc:
+        reason = str(exc) if isinstance(exc, ValidationError) else "Continuation workspace unavailable."
+        store.loop_update(claimed["task"], claimed["revision"],
+                          {**claimed, "state": "paused", "pause_reason": reason, "claim": None})
+
+
+def advance_loops(store: Store, settings: WorkerSettings) -> list[dict[str, Any]]:
+    advanced = []
+    for record in store.loop_active(settings.profile):
+        try:
+            _tick(store, record, settings)
+        except ValidationError as exc:
+            store.loop_update(record["task"], record["revision"],
+                              {**record, "state": "paused", "pause_reason": str(exc), "claim": None})
+        status = loop_status(store, record["task"])
+        if status["revision"] != record["revision"]:
+            advanced.append(status)
+    return advanced
+
+
+def reconcile_local_claim(store: Store, settings: WorkerSettings) -> dict[str, Any] | None:
+    for record in store.loop_active(settings.profile):
+        for ref in record["jobs"]:
+            job_id = ref["job_id"]
+            if store.job(job_id)["state"] == "claimed" and store.queued_profile(job_id) is None:
+                try:
+                    return run_backtest(store, job_id, settings.executable)
+                except ValidationError as exc:
+                    pause_native_error(store, settings.profile, job_id, exc)
+                    return None
+    return None
+
+
+def pause_native_error(store: Store, profile: str, job_id: str, error: ValidationError) -> bool:
+    if "loop" not in store.health()["capabilities"]:
+        return False
+    for record in store.loop_active(profile):
+        if any(ref["job_id"] == job_id for ref in record["jobs"]):
+            if store.job(job_id)["state"] not in TERMINAL:
+                store.loop_update(record["task"], record["revision"], {
+                    **record, "state": "paused", "pause_reason": str(error), "claim": None,
+                })
+            return True
+    return False

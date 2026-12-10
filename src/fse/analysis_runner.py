@@ -72,8 +72,12 @@ def start_analysis(work: Path) -> subprocess.Popen[bytes]:
     return subprocess.Popen([sys.executable, "-m", "fse.analysis_runner"], **options)
 
 
-def _command(work: Path, argv: list[str], timeout_seconds: int) -> tuple[bytes | None, str | None]:
-    binary = shutil.which(argv[0])
+def _command(work: Path, argv: list[str], timeout_seconds: int, *,
+             cwd: Path | None = None) -> tuple[bytes | None, str | None]:
+    program = argv[0]
+    if cwd is not None and not Path(program).is_absolute() and ("/" in program or "\\" in program):
+        program = str(cwd / program)
+    binary = shutil.which(program)
     if binary is None or (sys.platform == "win32" and Path(binary).suffix.lower() != ".exe"):
         return None, "command_unavailable"
     options: dict[str, Any] = {}
@@ -82,7 +86,7 @@ def _command(work: Path, argv: list[str], timeout_seconds: int) -> tuple[bytes |
     try:
         with (work / "request.json").open("rb") as request:
             process = subprocess.Popen(
-                [str(Path(binary).absolute()), *argv[1:]], cwd=work, env=operator_environment(),
+                [str(Path(binary).absolute()), *argv[1:]], cwd=cwd or work, env=operator_environment(),
                 stdin=request, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options,
             )
     except OSError:

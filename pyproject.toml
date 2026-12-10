@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freqtrade-strategy-engine"
-version = "0.1.0"
+version = "0.2.0"
 description = "Durable task registration and evidence tracking for Freqtrade research"
 readme = "README.md"
 license = "MIT"
@@ -27,5 +27,7 @@ where = ["src"]
 "share/fse/skills/fse" = ["skills/fse/SKILL.md"]
 "share/fse/skills/fse-init" = ["skills/fse-init/SKILL.md"]
 "share/fse/skills/fse-loop" = ["skills/fse-loop/SKILL.md"]
+"share/fse/skills/fse-loop/references" = ["skills/fse-loop/references/continuation.md"]
 "share/fse/skills/fse-search" = ["skills/fse-search/SKILL.md"]
+"share/fse/skills/fse-search/references" = ["skills/fse-search/references/*.md"]
 "share/fse/skills/fse-release" = ["skills/fse-release/SKILL.md"]

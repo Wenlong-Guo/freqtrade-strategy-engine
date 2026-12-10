@@ -28,6 +28,9 @@ fse [--project DIR] status [--task TASK]
 fse [--project DIR] run --job JOB
 fse [--project DIR] submit --job JOB --profile PROFILE
 fse [--project DIR] worker [--native-only | --analysis-only]
+fse [--project DIR] loop preflight --file FILE
+fse [--project DIR] loop status --task TASK
+fse [--project DIR] search --help
 fse [--project DIR] status --job JOB --result
 fse [--project DIR] archive verify --job JOB
 fse [--project DIR] analyze --job JOB --file -

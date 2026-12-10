@@ -5,16 +5,22 @@ description: Register, run, inspect and resume Freqtrade research iterations wit
 
 # Strategy Research Loop
 
-Use this skill for continuing strategy research across iterations. Use `fse doctor` to check execution and archive capabilities. Read the strategy project's execution policy before running.
+Check the project's research authorization, acceptance rules, native route and budget. Run `fse doctor`. Existing workspaces gain the `loop` capability after `fse init` upgrades the store.
 
-## Work the iteration
+## Enable or resume an automatic loop
 
-1. Read the task via `fse status --task TASK` or MCP `task_get`. Match the goal, baseline and budget. Use `$fse-init` if the strategy project needs setup.
-2. Form a testable hypothesis. Define one change and the comparison inputs to keep fixed. Prepare the candidate and freeze the iteration with `fse prepare --file -` or an existing specification file. Use the returned job ID and input hash to bind the run.
-3. Use `fse run --job JOB` for an authorized local native job. For a configured worker use `fse submit --job JOB --profile PROFILE` followed by the project's worker. Reuse the job ID to reconcile a pending receipt. Read the frozen execution kind and stage before scheduling work.
-4. Read `fse status --job JOB --result` or MCP `job_result`. Check each gate's source and unit. Use the stored callback analysis when configured. Use `fse analyze --job JOB --file -` for additional interpretation, binding both input and result digests. Use `fse archive verify --job JOB` to verify source evidence or restore it into a new directory.
-5. Stop when the task meets its gate or exhausts its budget. A revised candidate or hypothesis gets a new iteration. Changes to the frozen task contract require a new task.
+1. Read `fse status --task TASK` and `fse status --job JOB --include-spec` for the latest candidate. Recover the original task, version, job IDs and frozen input hashes. If the project uses an earlier store, have the project supply a read-only evidence reference with the original task ID, plan, jobs, receipts and verdict.
+2. Configure the project continuation command and, where needed, the analysis command in `.fse/worker.json`. Freeze the project task, budget and anchor using the [continuation contract](references/continuation.md).
+3. Use `fse loop preflight --file LOOP.json` before enabling. Use `fse loop start --file LOOP.json` with project authorization. An identical start returns the existing loop at its current phase.
+4. Run `fse worker --poll-interval 5` under the project supervisor. A split route uses `--native-only` for native jobs and `--continuation-only` for decisions and any missing loop analyses. A saved decision and its staged inputs survive restart. The worker applies it once using the existing native queue.
+5. Query `fse loop status --task TASK` or MCP `loop_get`. Use `fse loop history --task TASK` to trace evidence, verdicts and requested actions. Restart the original worker after an interruption. If paused, resolve the reported reason, verify the original route and evidence, then use `fse loop resume --task TASK`. `fse loop pause --task TASK --reason TEXT` stops new admissions and claims.
+
+## Search and verify
+
+Use `$fse-search` from the project handler or while preparing its next decision. Its `fse search plan`, `freeze`, `grid` and `reconcile` commands work from the strategy project. Bind the chosen inputs and parameters to the next wave. Use ordinary frozen-parameter retests, ablations, neighborhood comparisons and time validation before asking the project to accept a candidate. Keep the final holdout sealed for the release assessment.
+
+The single-iteration flow still uses `fse prepare`, `fse run` or `fse submit`, `fse status --job JOB --result`, `fse analyze` and `fse archive verify`.
 
 ## Handoff
 
-Report the task, iteration, job ID, native evidence, and outcome. Use `$fse-search` when the result calls for a bounded parameter comparison or `$fse-release` when the candidate has release evidence.
+Report the task, candidate version, job identities, verified receipts, phase, latest decision and remaining budget. Use `$fse-release` when the project requests release evidence.

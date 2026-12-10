@@ -7,6 +7,7 @@ import importlib.util
 import shutil
 import sys
 import time
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .execution import (
@@ -16,17 +17,26 @@ from .execution import (
     run_backtest,
     verify_archive,
 )
+from .loop import loop_status, preflight, set_pause, start_loop
 from .project import Project, available_backends
 from .release import release_report
-from .spec import MAX_SPEC_BYTES, Spec, ValidationError, encode_json
+from .spec import MAX_SPEC_BYTES, Spec, ValidationError, encode_json, exact_object, parse_json
 from .store import open_store
 from .worker import WorkerSettings, work_once
+
+
+def _version() -> str:
+    try:
+        return version("freqtrade-strategy-engine")
+    except PackageNotFoundError:
+        return "source checkout"
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fse", description="Run and resume Freqtrade research tasks.",
                                      allow_abbrev=False)
     parser.add_argument("--project", type=Path, default=Path.cwd(), help="strategy project directory")
+    parser.add_argument("--version", action="version", version=f"fse {_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="initialize project and selected store")
     init.add_argument("--name", help="project name")
@@ -57,7 +67,31 @@ def _parser() -> argparse.ArgumentParser:
     stages = worker.add_mutually_exclusive_group()
     stages.add_argument("--native-only", action="store_true", help="execute native jobs and recover receipts")
     stages.add_argument("--analysis-only", action="store_true", help="process completed results with the configured command")
+    stages.add_argument("--continuation-only", action="store_true", help="resume active loops and process their decisions")
     worker.add_argument("--poll-interval", type=int, help="poll every 1–60 seconds instead of running once")
+    loop = commands.add_parser("loop", help="authorize, inspect and resume project research loops")
+    loop_commands = loop.add_subparsers(dest="action", required=True)
+    check = loop_commands.add_parser("preflight", help="verify original job and evidence bindings without writing")
+    source = check.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", help="loop input JSON or - for stdin")
+    source.add_argument("--external", help="external history reference JSON or - for stdin")
+    start = loop_commands.add_parser("start", help="authorize a frozen loop for the configured worker")
+    start.add_argument("--file", required=True, help="loop input JSON or - for stdin")
+    for name in ("status", "history", "pause", "resume"):
+        loop_action = loop_commands.add_parser(name)
+        loop_action.add_argument("--task", required=True, help="loop task identifier")
+        if name == "pause":
+            loop_action.add_argument("--reason", help="operator reason to record")
+    search = commands.add_parser("search", help="plan and reconcile a frozen indicator search")
+    search_actions = search.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("plan", "count legal points and plan coverage"), ("freeze", "freeze training input hashes and search budgets"),
+        ("grid", "list the ordinary backtests for a frozen run"), ("reconcile", "measure actual work from native receipts"),
+    ):
+        subcommand = search_actions.add_parser(action, help=help_text)
+        subcommand.add_argument("--file", required=True, help="search JSON file or - for stdin")
+        if action == "grid":
+            subcommand.add_argument("--run", required=True, help="frozen structure/fold/seed key")
     archive = commands.add_parser("archive", help="list, verify, or restore original job evidence")
     archive_commands = archive.add_subparsers(dest="action", required=True)
     for action in ("list", "verify", "restore"):
@@ -77,11 +111,42 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _spec_bytes(file: str) -> bytes:
+def _spec_bytes(file: str, limit: int = MAX_SPEC_BYTES) -> bytes:
     if file == "-":
-        return sys.stdin.buffer.read(MAX_SPEC_BYTES + 1)
+        return sys.stdin.buffer.read(limit + 1)
     with Path(file).open("rb") as stream:
-        return stream.read(MAX_SPEC_BYTES + 1)
+        return stream.read(limit + 1)
+
+
+def _search(root: Path, args: argparse.Namespace) -> object:
+    from .search import SearchError, freeze_search_budget, grid_points, plan_search, reconcile_search
+    from .search_jobs import MAX_SEARCH_BYTES, file_hashes, reconcile_jobs
+
+    raw = _spec_bytes(args.file, MAX_SEARCH_BYTES)
+    if len(raw) > MAX_SEARCH_BYTES:
+        raise ValidationError("Search JSON exceeds 8 MiB.")
+    data = parse_json(raw)
+    try:
+        if args.action == "plan":
+            return plan_search(data)
+        if args.action == "freeze":
+            if isinstance(data, dict) and "input_hashes" in data:
+                envelope = exact_object(data, "spec", "input_hashes")
+                hashes = envelope["input_hashes"]
+            else:
+                envelope = exact_object(data, "spec", "inputs")
+                hashes = file_hashes(root, envelope["inputs"])
+            return freeze_search_budget(envelope["spec"], hashes)
+        if args.action == "grid":
+            return {"run_key": args.run, "points": list(grid_points(data, args.run))}
+        if isinstance(data, dict) and "jobs" in data:
+            envelope = exact_object(data, "frozen", "jobs")
+            store = execution_store(open_store(Project.load(root)))
+            return reconcile_jobs(store, envelope["frozen"], envelope["jobs"])
+        envelope = exact_object(data, "frozen", "receipts")
+        return reconcile_search(envelope["frozen"], envelope["receipts"])
+    except SearchError as exc:
+        raise ValidationError(str(exc)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,7 +155,19 @@ def main(argv: list[str] | None = None) -> int:
         root = args.project.resolve(strict=True)
         if not root.is_dir():
             raise ValidationError("Project directory is required.")
-        if args.command == "init":
+        if args.command == "search":
+            result = _search(root, args)
+        elif args.command == "loop" and args.action == "preflight":
+            raw = _spec_bytes(args.external if args.external is not None else args.file)
+            if args.external is not None:
+                result = preflight(root, raw, external_only=True)
+            else:
+                data = parse_json(raw) if len(raw) <= MAX_SPEC_BYTES else None
+                durable = None
+                if isinstance(data, dict) and "external" not in data:
+                    durable = execution_store(open_store(Project.load(root)))
+                result = preflight(root, raw, durable)
+        elif args.command == "init":
             project = Project.create(root, args.name, args.backend, args.database_env, args.postgres_schema)
             if args.remember_connection:
                 project.remember_database_url()
@@ -103,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "doctor":
                 result = {
                     **store.health(),
+                    "fse_version": _version(),
                     "mcp_installed": importlib.util.find_spec("mcp") is not None,
                     "freqtrade_on_path": shutil.which("freqtrade") is not None,
                     "worker_configured": project.worker_settings_path().is_file(),
@@ -111,6 +189,17 @@ def main(argv: list[str] | None = None) -> int:
                 result = store.prepare(Spec.freeze(_spec_bytes(args.file), root))
             elif args.command == "submit":
                 result = enqueue_native(execution_store(store), args.job, args.profile)
+            elif args.command == "loop":
+                durable = execution_store(store)
+                if args.action == "start":
+                    result = start_loop(durable, WorkerSettings.load(durable), _spec_bytes(args.file))
+                elif args.action == "history":
+                    result = {"task": args.task, "decisions": durable.loop_history(args.task)}
+                elif args.action == "status":
+                    result = loop_status(durable, args.task)
+                else:
+                    settings = WorkerSettings.load(durable) if args.action == "resume" else None
+                    result = set_pause(durable, args.task, settings, getattr(args, "reason", None))
             elif args.command == "release":
                 durable = execution_store(store)
                 report = release_report(durable, args.job, _spec_bytes(args.file))
@@ -123,9 +212,13 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValidationError("Worker poll interval must be 1–60 seconds.")
                 if args.analysis_only and settings.analysis is None:
                     raise ValidationError("Configure an analysis command before starting an analysis-only worker.")
+                if args.continuation_only and settings.continuation is None:
+                    raise ValidationError("Configure the continuation command before starting a continuation worker.")
                 previous: dict[str, object] = {}
                 while True:
-                    result = work_once(durable, settings, native=not args.analysis_only, analysis=not args.native_only)
+                    result = work_once(durable, settings, native=not (args.analysis_only or args.continuation_only),
+                                       analysis=not (args.native_only or args.continuation_only),
+                                       continuation=not (args.native_only or args.analysis_only))
                     if interval is None:
                         break
                     if result != previous:

@@ -110,6 +110,40 @@ def _gates(gates: Any) -> None:
         seen.add(key)
 
 
+def validate_contract(data: Any) -> dict[str, Any]:
+    data = exact_object(data, *CONTRACT_FIELDS)
+    if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+        raise ValidationError("Unsupported task schema_version")
+    identifier(data["task"], "task")
+    _text(data["goal"], "goal")
+    baseline = exact_object(data["baseline"], "version", "sha256")
+    _text(baseline["version"], "baseline.version")
+    _hash(baseline["sha256"], "baseline.sha256")
+    scope = exact_object(data["scope"], "include", "exclude")
+    for field in scope:
+        _string_list(scope[field], f"scope.{field}")
+    if not isinstance(data["constraints"], dict):
+        raise ValidationError("constraints must be an object")
+    if "release" in data["constraints"]:
+        from .release import release_policy
+
+        release_policy(data["constraints"]["release"])
+    _gates(data["gates"])
+    limit = exact_object(data["loop"], "max_iterations")["max_iterations"]
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValidationError("loop.max_iterations must be an integer from 1 to 1000")
+    return data
+
+
+def validate_candidate(data: Any) -> dict[str, Any]:
+    candidate = exact_object(data, "version", "entrypoint", "parameters")
+    _text(candidate["version"], "candidate.version")
+    _text(candidate["entrypoint"], "candidate.entrypoint")
+    if not isinstance(candidate["parameters"], dict):
+        raise ValidationError("candidate.parameters must be an object")
+    return candidate
+
+
 def _freeze_inputs(root: Path, inputs: Any) -> list[dict[str, str]]:
     if not isinstance(inputs, list) or not inputs:
         raise ValidationError("inputs must identify at least one project file")
@@ -163,35 +197,14 @@ class Spec:
         if len(raw) > MAX_SPEC_BYTES:
             raise ValidationError("Task specification exceeds 256 KiB")
         data = exact_object(parse_json(raw), *SPEC_FIELDS)
-        if type(data["schema_version"]) is not int or data["schema_version"] != 1:
-            raise ValidationError("Unsupported task schema_version")
-        task = identifier(data["task"], "task")
-        for field in ("goal", "hypothesis"):
-            _text(data[field], field)
-        baseline = exact_object(data["baseline"], "version", "sha256")
-        _text(baseline["version"], "baseline.version")
-        _hash(baseline["sha256"], "baseline.sha256")
-        scope = exact_object(data["scope"], "include", "exclude")
-        for field in scope:
-            _string_list(scope[field], f"scope.{field}")
-        if not isinstance(data["constraints"], dict):
-            raise ValidationError("constraints must be an object")
-        if "release" in data["constraints"]:
-            from .release import release_policy
-
-            release_policy(data["constraints"]["release"])
-        _gates(data["gates"])
-        limit = exact_object(data["loop"], "max_iterations")["max_iterations"]
+        contract = validate_contract({field: data[field] for field in CONTRACT_FIELDS})
+        task = contract["task"]
+        _text(data["hypothesis"], "hypothesis")
+        limit = contract["loop"]["max_iterations"]
         iteration = data["iteration"]
-        if type(limit) is not int or not 1 <= limit <= 1000:
-            raise ValidationError("loop.max_iterations must be an integer from 1 to 1000")
         if type(iteration) is not int or not 1 <= iteration <= limit:
             raise ValidationError("iteration must be within the declared loop budget")
-        candidate = exact_object(data["candidate"], "version", "entrypoint", "parameters")
-        _text(candidate["version"], "candidate.version")
-        _text(candidate["entrypoint"], "candidate.entrypoint")
-        if not isinstance(candidate["parameters"], dict):
-            raise ValidationError("candidate.parameters must be an object")
+        validate_candidate(data["candidate"])
         execution = exact_object(data["execution"], "kind", "engine", "options")
         identifier(execution["kind"], "execution.kind")
         _text(execution["engine"], "execution.engine")

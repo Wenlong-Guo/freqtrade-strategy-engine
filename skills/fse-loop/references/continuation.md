@@ -1,0 +1,79 @@
+# Automatic continuation contract
+
+## Enable the worker
+
+Upgrade a built-in FSE store with `fse init` in the strategy workspace. The migration preserves existing job IDs, archive hashes and event cursors. Keep the workspace and profile that own any native claim. A split route runs the native worker on the execution host and the continuation worker beside the project decision program.
+
+Configure the project command in the private `.fse/worker.json`.
+
+```json
+{
+  "profile": "research",
+  "freqtrade_executable": null,
+  "analysis": null,
+  "continuation": {
+    "argv": ["python3", "automation/research_decision.py"],
+    "timeout_seconds": 180,
+    "require_analysis": false
+  }
+}
+```
+
+Set `analysis` to the existing configured callback if each completed native job requires a separate analysis. `require_analysis` defaults to true. A continuation can also read a manual analysis bound to the job and result hashes. Callbacks run with a restricted environment. Their authentication, configuration and any model prompts belong to the project. The continuation runs with the strategy workspace as its working directory and resolves relative executable paths there. It reads JSON on standard input and writes a single JSON object to standard output. Its request SHA-256 is stable across retries of that decision. Keep external effects idempotent and let FSE submit the native work.
+
+## Authorize a frozen start
+
+For an existing FSE task, bind the most recent jobs for the current candidate in their original iteration order.
+
+```json
+{
+  "schema_version": 1,
+  "task": "entry-review",
+  "version": "volume-a",
+  "budget": {"jobs": 8, "hyperopt_epochs": 0, "new_candidates": 2},
+  "jobs": [
+    {"job_id": "<original job UUID>", "input_sha256": "<original frozen spec SHA-256>"}
+  ]
+}
+```
+
+An optional `analysis_id` selects a particular verified analysis. A prepared starting job is queued and charged to the authorization. A job that has already entered its route or completed is prior work. FSE uses the original binding to recover a local claim or let the assigned worker reconcile a queued claim.
+
+For a historical store, replace the top-level `jobs` with `external` and add a local FSE `contract`, `candidate` and `hypothesis`. The contract is the task part of a prepare spec, from `schema_version` through `loop`. Use the same `task` in the contract and the same `version` in the candidate and source. A local task identifier can map to an opaque historical task ID.
+
+| External field | Required contents |
+| --- | --- |
+| `provider` | Project-chosen historical source name |
+| `task_id`, `version` | Original task identity and version |
+| `plan` | Reference to the original frozen plan |
+| `jobs` | One entry per known terminal job with `job_id`, `input_sha256`, `receipt`, `result`, and `analysis` |
+| `verdict` | Original `status` and its `reference` |
+
+Each file reference has a project-relative `path` and the SHA-256 of the original bytes. `result`, `analysis`, and the verdict reference carry JSON metadata. Use `null` for a missing analysis or verdict reference. The project adapter reads its historical source through its read-only interface and verifies the native schema and cross-record bindings before exposing those references. FSE rehashes the bytes and checks the common identities. An already completed first pass retains its original job IDs. Use `fse loop preflight --external SOURCE.json` to verify its references from an uninitialized directory. Leave pending external jobs with the original reconciler until it has sealed their receipts.
+
+```sh
+fse loop preflight --file loop.json
+fse loop start --file loop.json
+fse worker --poll-interval 5
+fse loop status --task entry-review
+fse loop history --task entry-review
+```
+
+The project sets three limits for new work. `jobs` counts admission of native jobs. `hyperopt_epochs` counts admitted epoch capacity. `new_candidates` counts distinct versions proposed by the handler after the start. Controls keep the current version. The immutable task's `loop.max_iterations` also limits the number of registered native iterations. Each native job occupies one iteration. Budget is reserved on admission even if a run subsequently fails or stops early. Check actual work in its receipts.
+
+## Decide and admit work
+
+A version 1 request contains the task, step, candidate, hypothesis, frozen task contract, remaining budget, current verified native results and analyses, prior job references, and the previous decision. A historical start carries the original source and verdict. The project can inspect evidence further using the corresponding read-only status and archive commands.
+
+Return `schema_version` 1, the exact `request_sha256`, a project `verdict`, an `action` and a `reason`.
+
+| Action | Additional fields | Effect |
+| --- | --- | --- |
+| `controls` | `jobs` | Run further checks for the current candidate version and hypothesis |
+| `next` | `candidate`, `hypothesis`, `jobs` | Archive the current decision and advance to a new version and hypothesis |
+| `complete` | | Record project acceptance and close the loop |
+| `pause` | | Save the reason and wait for an operator to resume |
+
+Each `jobs` entry contains a native `execution` object and `inputs` list in the same format as `fse prepare`. It may include `parameters` for a fixed-parameter control with its matching Freqtrade sidecar. References may include the `search` binding used by `$fse-search`. FSE assigns the next ordered iteration, verifies the files and saves each prepared job and its input bytes together with the decision. A later worker pass admits the whole wave and debits its budget in one transaction. Two workers reading the same phase can commit it once. Each native job uses the normal queue and receipt recovery.
+
+`loop status` shows the current phase, last verdict, pending job identities, next action, pause reason and remaining budget. Use `fse loop pause --task TASK --reason TEXT` to stop new claims and admissions. In-flight native claims keep their identity and may finish. Fix a reported failure and run `fse loop resume --task TASK` with the original configuration. A completed or budget-exhausted authorization remains in history. Attach any missing verified analysis through `fse analyze` before resuming a loop that requires analysis.

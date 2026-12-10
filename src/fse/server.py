@@ -52,6 +52,16 @@ def serve(store: ResearchStore) -> None:
     if isinstance(store, Store) and store.project.backend in BACKENDS and "archive" in store.health()["capabilities"]:
         durable = store
 
+        if "loop" in durable.health()["capabilities"]:
+            @server.tool(annotations=read_only)
+            def loop_get(task: str) -> dict[str, Any]:
+                """Read the loop phase, latest decision, next action, pause reason, and remaining budget."""
+                from .loop import loop_status
+
+                status = loop_status(durable, task)
+                return {key: status[key] for key in ("task", "state", "phase", "next_action", "pause_reason",
+                                                    "budget_remaining")} | {"status_json": encode_json(status)}
+
         @server.tool(annotations=read_only)
         def job_result(job_id: str, analysis_id: str | None = None) -> dict[str, Any]:
             """Read exact result metadata or an existing hash-bound analysis for this job."""
