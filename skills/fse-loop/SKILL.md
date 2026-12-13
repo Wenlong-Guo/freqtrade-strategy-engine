@@ -5,6 +5,13 @@ description: Register, run, inspect and resume Freqtrade research iterations wit
 
 # Strategy Research Loop
 
+## Continuing an existing task
+
+Read the task, revision, previous decision, receipts, effective budget and the host's outstanding candidate reviews. Prioritize verified unfinished decisions before scheduling a new hypothesis. A registered supervisor owns dispatch. Do not start a second worker or poll from an analysis conversation. A callback handles one request, publishes one validated response and ends.
+
+Distinguish waiting for evidence, administrative pauses, exhausted budgets and service faults. Never resume a user pause automatically. For an authorized recovery, recheck the revision and originating request at commit. Reconcile uncertain acceptance before another submission. Record completed, failed, insufficient or waiting with the current recovery identity and the exact next condition.
+
+
 Check the project's research authorization, acceptance rules, native route and budget. Run `fse doctor`. Existing workspaces gain the `loop` capability after `fse init` upgrades the store.
 
 ## Enable or resume an automatic loop

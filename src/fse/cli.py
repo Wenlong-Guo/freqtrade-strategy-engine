@@ -45,7 +45,8 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--database-env", help="environment variable holding the remote database connection")
     init.add_argument("--postgres-schema", help="PostgreSQL schema for this store")
     init.add_argument("--remember-connection", action="store_true", help="save the connection privately in .fse")
-    commands.add_parser("doctor", help="check the current project and storage connection")
+    doctor = commands.add_parser("doctor", help="check the current project and storage connection")
+    doctor.add_argument("--verify-skills", action="store_true", help="require the distributed and project skill sets")
     prepare = commands.add_parser("prepare", help="freeze and register a task iteration")
     prepare.add_argument("--file", required=True, help="task JSON file or - for stdin")
     status = commands.add_parser("status", help="list tasks or inspect a task, job, or event page")
@@ -86,6 +87,9 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("status", "history", "pause", "resume"):
         loop_action = loop_commands.add_parser(name)
         loop_action.add_argument("--task", required=True, help="loop task identifier")
+        if name == "resume":
+            loop_action.add_argument("--expected-revision", type=int)
+            loop_action.add_argument("--expected-request-sha256")
         if name == "pause":
             loop_action.add_argument("--reason", help="operator reason to record")
     search = commands.add_parser("search", help="plan and reconcile a frozen indicator search")
@@ -231,13 +235,20 @@ def main(argv: list[str] | None = None) -> int:
             project = Project.load(root)
             store = open_store(project)
             if args.command == "doctor":
+                from .integrity import skill_report
+                skills = skill_report(project.root)
                 result = {
+                    "skills": skills,
                     **store.health(),
                     "fse_version": _version(),
                     "mcp_installed": importlib.util.find_spec("mcp") is not None,
                     "freqtrade_on_path": shutil.which("freqtrade") is not None,
                     "worker_configured": project.worker_settings_path().is_file(),
                 }
+                if args.verify_skills and not (skills["distribution"]["valid"] and skills["project"]["valid"]):
+                    result["ready"] = False
+                    print(encode_json(result))
+                    return 1
             elif args.command == "prepare":
                 result = store.prepare(Spec.freeze(_spec_bytes(args.file), root))
             elif args.command == "submit":
@@ -254,7 +265,9 @@ def main(argv: list[str] | None = None) -> int:
                     result = loop_status(durable, args.task)
                 else:
                     settings = WorkerSettings.load(durable) if args.action == "resume" else None
-                    result = set_pause(durable, args.task, settings, getattr(args, "reason", None))
+                    result = set_pause(durable, args.task, settings, getattr(args, "reason", None),
+                                       expected_revision=getattr(args, "expected_revision", None),
+                                       expected_request_sha256=getattr(args, "expected_request_sha256", None))
             elif args.command == "release":
                 durable = execution_store(store)
                 report = release_report(durable, args.job, _spec_bytes(args.file))

@@ -5,6 +5,15 @@ description: Use Freqtrade Strategy Engine to set up research, freeze and run na
 
 # Freqtrade Strategy Engine
 
+Read the host instructions first. Resolve the active task, authoritative policy, comparison baseline and current phase. A parent provides attribution and provenance. Require a matching frozen reference for economic decisions. If the requested task exists, inspect it before considering initialization. Respect the project's designated supervisor and delivery channel.
+
+## Dispatch contract
+
+Return the task, phase, status, evidence references, missing prerequisites and next owner. Use completed, failed, insufficient evidence or waiting as the handoff status. Read only the next skill and the references required for that phase. Status and archive reads use MCP or CLI. Mutating CLI operations require the project's authorization and a verified worker identity.
+
+On restart compare the loaded skills with the project deployment using `fse doctor --verify-skills`. Recover existing jobs before proposing a new one. A policy conflict blocks a new submission. Emit a bounded diagnostic with the conflicting fields.
+
+
 Use the strategy project's research policy to define each task. Use FSE CLI for workspace setup, freezing, job execution, archival and analysis writes. Use MCP to read existing state and evidence.
 
 ## Route the request

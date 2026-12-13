@@ -39,8 +39,10 @@ class WebServerTests(unittest.TestCase):
         self.thread.join(timeout=2)
         self.temp.cleanup()
 
-    def request(self, path, method="GET", authorized=True):
+    def request(self, path, method="GET", authorized=True, snapshot=None):
         request = Request(self.url + path, method=method)
+        if snapshot:
+            request.add_header("X-FSE-Snapshot", snapshot)
         if authorized:
             token = base64.b64encode(b"viewer:test-password").decode("ascii")
             request.add_header("Authorization", "Basic " + token)
@@ -96,10 +98,14 @@ class WebServerTests(unittest.TestCase):
         current = self.root / "CURRENT"
         current.write_bytes(b"release-1\n")
         with self.request("/api/overview") as response:
+            self.assertEqual(response.headers["X-FSE-Snapshot"], "release-1")
             self.assertIn(b"first", response.read())
         temporary = self.root / "CURRENT.new"
         temporary.write_bytes(b"release-2\n")
         temporary.replace(current)
+        with self.assertRaises(HTTPError) as stale:
+            self.request("/api/jobs/45454545-a222-4be4-8db1-0e1417623381", snapshot="release-1")
+        self.assertEqual(stale.exception.code, 409)
         with self.request("/api/overview") as response:
             self.assertIn(b"second", response.read())
         selected, selected_id = resolve_snapshot_root(self.root)

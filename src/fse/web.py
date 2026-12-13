@@ -151,8 +151,10 @@ def _handler(root: Path, static_root: Path, username: bytes, password: bytes,
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+        def _send(self, status: HTTPStatus, body: bytes, content_type: str, snapshot_id: str | None = None) -> None:
             self.send_response(status)
+            if snapshot_id:
+                self.send_header("X-FSE-Snapshot", snapshot_id)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -198,7 +200,7 @@ def _handler(root: Path, static_root: Path, username: bytes, password: bytes,
                 return
             if request_path == "/api/overview":
                 try:
-                    snapshot_root, _ = resolve_snapshot_root(root)
+                    snapshot_root, snapshot_id = resolve_snapshot_root(root)
                 except ValidationError:
                     self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"Snapshot unavailable\n", "text/plain; charset=utf-8")
                     return
@@ -206,7 +208,7 @@ def _handler(root: Path, static_root: Path, username: bytes, password: bytes,
                 if data is None:
                     self._send(HTTPStatus.NOT_FOUND, b"Not found\n", "text/plain; charset=utf-8")
                 else:
-                    self._send(HTTPStatus.OK, data, "application/json; charset=utf-8")
+                    self._send(HTTPStatus.OK, data, "application/json; charset=utf-8", snapshot_id)
                 return
             prefix = "/api/jobs/"
             if request_path.startswith(prefix):
@@ -215,15 +217,19 @@ def _handler(root: Path, static_root: Path, username: bytes, password: bytes,
                     self._send(HTTPStatus.NOT_FOUND, b"Not found\n", "text/plain; charset=utf-8")
                     return
                 try:
-                    snapshot_root, _ = resolve_snapshot_root(root)
+                    snapshot_root, snapshot_id = resolve_snapshot_root(root)
                 except ValidationError:
                     self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"Snapshot unavailable\n", "text/plain; charset=utf-8")
+                    return
+                expected = self.headers.get("X-FSE-Snapshot")
+                if expected is not None and expected != snapshot_id:
+                    self._send(HTTPStatus.CONFLICT, b"Refresh the overview.\n", "text/plain; charset=utf-8")
                     return
                 data = _json_file(snapshot_root / "jobs" / f"{job_id}.json", snapshot_root / "jobs")
                 if data is None:
                     self._send(HTTPStatus.NOT_FOUND, b"Not found\n", "text/plain; charset=utf-8")
                 else:
-                    self._send(HTTPStatus.OK, data, "application/json; charset=utf-8")
+                    self._send(HTTPStatus.OK, data, "application/json; charset=utf-8", snapshot_id)
                 return
             asset = _ASSETS.get(request_path)
             if asset is None:

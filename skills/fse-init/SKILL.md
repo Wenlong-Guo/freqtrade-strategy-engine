@@ -5,6 +5,13 @@ description: Initialize a Freqtrade Strategy Engine workspace and prepare its fi
 
 # Initialize an FSE Workspace
 
+## Preconditions
+
+Use only for a genuinely new workspace or task. Resolve the target project and storage identity, then check for an existing task. An existing or interrupted task belongs to `$fse-loop`. Preserve its backend and worker identity. Never create a second supervisor to recover work. Use `fse doctor --verify-skills` after installing matching project skills.
+
+Return readiness, evidence and next owner. Missing setup evidence is insufficient. An existing live job is waiting. On failure retain the original project and report the failed check.
+
+
 Use this skill when a strategy project needs its FSE workspace initialized or its first research task prepared. Use the strategy project's rules to define the task and its reproducible inputs.
 
 ## Initialize

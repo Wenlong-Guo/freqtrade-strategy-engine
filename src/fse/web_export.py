@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import math
+import hashlib
 import tempfile
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -13,6 +15,56 @@ from uuid import UUID
 from .spec import ValidationError, encode_json
 
 MAX_WEB_FILE_BYTES = 256 * 1024 * 1024
+
+
+def _safe_budget(value: Any, depth: int = 0) -> Any:
+    """Keep loop budgets numeric and bounded before they reach a public snapshot."""
+    if depth > 4:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        return value if math.isfinite(float(value)) else None
+    if isinstance(value, dict):
+        return {
+            key: clean
+            for key, item in value.items()
+            if isinstance(key, str)
+            and len(key) <= 60
+            and key.replace("_", "").replace("-", "").isalnum()
+            and not any(word in key.lower() for word in ("secret", "password", "key"))
+            and (clean := _safe_budget(item, depth + 1)) is not None
+        }
+    return None
+
+
+def _stage(spec: Any) -> str | None:
+    if not isinstance(spec, dict):
+        return None
+    for key in ("research_stage", "plan_stage", "stage", "phase"):
+        value = spec.get(key)
+        if isinstance(value, str):
+            normalized = "".join(ch for ch in value.lower() if ch.isalpha())
+            aliases = {
+                "train": "training", "training": "training",
+                "study": "study", "research": "study",
+                "acceptance": "acceptance", "validation": "acceptance",
+                "search": "search", "hyperopt": "search",
+                "extension": "extension", "extend": "extension",
+            }
+            if normalized in aliases:
+                return aliases[normalized]
+    execution = spec.get("execution")
+    return "search" if isinstance(execution, dict) and execution.get("kind") == "hyperopt" else None
+
+
+def _fee(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return f"{number * 100:.6f}".rstrip("0").rstrip(".") + "%"
 
 
 def _atomic_json(path: Path, value: object) -> None:
@@ -69,6 +121,7 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
         if not page.get("events") or next_cursor <= cursor:
             break
         cursor = next_cursor
+    event_cursor = max((int(event.get("cursor", 0)) for event in stored_events), default=0)
     events_by_job: dict[str, list[dict[str, Any]]] = {}
     for event in stored_events:
         job_id = str(event.get("job_id", ""))
@@ -83,9 +136,32 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
         task_record = store.task(task_name)
         jobs = task_record.get("jobs", [])
         task_summary = {"task": task_name, **_pick(task_record, "goal")}
+        loop = store.loop_get(task_name) or {}
         if jobs:
             task_summary["state"] = jobs[-1].get("state", "unknown")
             task_summary["step"] = len(jobs)
+        for key, aliases in {
+            "state": ("state",),
+            "phase": ("phase",),
+            "step": ("step",),
+            "next_action": ("next_action",),
+            "pause_reason": ("pause_reason", "paused_reason"),
+            "deadline": ("deadline", "expires_at"),
+            "budget_remaining": ("budget_remaining", "authorized_budget_remaining", "remaining_budget"),
+        }.items():
+            value = next((loop[name] for name in aliases if loop.get(name) is not None), None)
+            if key == "budget_remaining":
+                value = _safe_budget(value)
+            elif key == "deadline" and isinstance(value, str):
+                try:
+                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    value = parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                except ValueError:
+                    value = None
+            elif key in {"state", "phase", "next_action", "pause_reason"} and isinstance(value, str):
+                value = value[:1000]
+            if value is not None:
+                task_summary[key] = value
         for job_row in jobs:
             job_id = str(job_row["job_id"])
             try:
@@ -103,7 +179,10 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
                         detailed[target] = candidate["version"]
                 baseline = spec.get("baseline")
                 if isinstance(baseline, dict) and isinstance(baseline.get("version"), str):
-                    detailed["parent"] = baseline["version"]
+                    detailed["baseline"] = baseline["version"]
+                candidate = spec.get("candidate")
+                if isinstance(candidate, dict) and isinstance(candidate.get("parent"), str):
+                    detailed["parent"] = candidate["parent"]
                 execution = spec.get("execution")
                 if isinstance(execution, dict) and isinstance(execution.get("kind"), str):
                     detailed["kind"] = execution["kind"]
@@ -114,10 +193,19 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
                 scope = spec.get("scope")
                 if isinstance(scope, dict):
                     detailed["window"] = _pick(scope, "start", "end")
+                detailed["stage"] = _stage(spec)
+                execution = spec.get("execution")
+                options = execution.get("options") if isinstance(execution, dict) else None
+                if isinstance(options, dict):
+                    detailed["fee"] = _fee(options.get("fee"))
             try:
                 result = store.result(job_id)
             except (AttributeError, RuntimeError):
                 result = {}
+            try:
+                archive = store.archive(job_id)
+            except (AttributeError, RuntimeError):
+                archive = []
             if result.get("result") and isinstance(result["result"], dict):
                 result = {**result, **result["result"]}
             native = result.get("native", {})
@@ -143,19 +231,40 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
                     del metrics[key]
             detailed.update(_pick(result, "validated", "ended_at", "error", "recovery", "decision"))
             detailed.update(_pick(native, "started_at", "ended_at", "error", "recovery"))
+            detailed.update(_pick(result, "started_at", "ended_at"))
             detailed["metrics"] = metrics
+            if metrics:
+                detailed["metrics_basis"] = "native_fse_result"
+            artifacts = []
+            for item in archive if isinstance(archive, list) else []:
+                digest = item.get("sha256") if isinstance(item, dict) else None
+                size = item.get("size_bytes") if isinstance(item, dict) else None
+                if (isinstance(digest, str) and len(digest) == 64
+                        and all(ch in "0123456789abcdef" for ch in digest.lower())
+                        and type(size) is int and 0 <= size <= MAX_WEB_FILE_BYTES):
+                    name = str(item.get("path", "")).rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                    artifacts.append({"kind": name.rsplit(".", 1)[-1][:24] if "." in name else "artifact",
+                                      "sha256": digest.lower(), "size_bytes": size})
+            detailed["receipt"] = {
+                "input_sha256": frozen.get("input_sha256"),
+                "result_sha256": result.get("result_sha256"),
+                "analysis_ids": [x.get("analysis_id") for x in result.get("analyses", [])
+                                 if isinstance(x, dict) and isinstance(x.get("analysis_id"), str)],
+                "artifacts": artifacts,
+            }
             detailed["analysis"] = result.get("analysis", {}) if isinstance(result.get("analysis"), dict) else {}
             detailed.setdefault("parameters", {})
             detailed.setdefault("trade_rows", [])
             detailed.setdefault("equity", [])
             detailed.setdefault("epochs", [])
             detailed["events"] = events_by_job.get(job_id, [])
+            detailed["job_revision"] = hashlib.sha256(encode_json(detailed).encode("utf-8")).hexdigest()
             _atomic_json(jobs_dir / f"{job_id}.json", detailed)
             summary = {
                 "task": task_name, "job_id": job_id, "iteration": job_row.get("iteration"),
                 "state": job_row.get("state", "unknown"), "prepared_at": job_row.get("prepared_at"),
-                **_pick(detailed, "version", "parent", "kind", "stage", "started_at", "ended_at",
-                        "validated", "fee", "window", "error", "recovery", "decision"),
+                **_pick(detailed, "version", "parent", "baseline", "kind", "stage", "metrics_basis", "started_at", "ended_at",
+                        "validated", "fee", "window", "error", "recovery", "decision", "job_revision"),
                 **metrics,
             }
             overview_jobs.append({key: val for key, val in summary.items() if val is not None})
@@ -169,12 +278,25 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
         "stage": event.get("kind", "unknown"), "message": event.get("kind", "FSE event"),
     } for event in stored_events]
 
+    # This records event-stream stability, not a transactional database snapshot.
+    tail = store.events(after=event_cursor, limit=1)
+    consistent = not bool(tail.get("events"))
+
+    snapshot_id = hashlib.sha256(encode_json({
+        "tasks": tasks, "jobs": overview_jobs, "events": event_records,
+    }).encode("utf-8")).hexdigest()
     overview = {
         "schema_version": 1,
+        "snapshot_id": snapshot_id,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "tasks": tasks,
         "jobs": overview_jobs,
         "events": event_records,
+        "snapshot": {
+            "consistent": consistent,
+            "event_cursor": event_cursor,
+            "checked_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        },
     }
     _atomic_json(root / "overview.json", overview)
     return {"directory": str(root), "tasks": len(tasks), "jobs": len(overview_jobs),

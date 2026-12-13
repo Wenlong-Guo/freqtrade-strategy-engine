@@ -87,3 +87,9 @@ The JSON object requires `schema_version` (1), `project_id`, `task`, `anchor_sha
 Retry with the same key and identical bytes. Conflicting reuse fails. The original budget and spending stay separate from the `grants` ledger. In `loop status`, `budget_remaining` tracks the original budget, `granted_budget_remaining` tracks the unexpired supplement, and `authorized_budget_remaining` shows the combined balance. The callback receives that combined balance in `budget_remaining`. FSE checks coverage again when admitting a wave. Expiry leaves previously admitted work and its receipts intact.
 
 For `budget_exhausted`, pass `--resume` only when the approved increase covers the shortfall and all other limits still fit. An operator pause remains in effect until an explicit `loop resume`.
+
+## Conditional recovery
+
+For a verified recoverable planner pause, pass both `--expected-revision REV` and `--expected-request-sha256 SHA` to `fse loop resume --task TASK`. Resolve them from the same loop status and decision. A mismatch requires another read and authorization check. Never remove the conditions to retry an automated recovery. A user pause overrides an automatic recovery. A paused job may still have a receipt in flight.
+
+Status separates original budget remaining, granted budget remaining and authorized budget remaining. The decision request carries the effective capacity at its creation. Before admission, the store rechecks the actual capacity and expiration. Reservation is distinct from verified execution. Recover the original job and preserve its charge on interrupted or partial runs.

@@ -252,16 +252,37 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
     public = ("task", "profile", "state", "source", "candidate", "hypothesis", "step", "spent", "budget",
               "anchor_sha256", "revision", "decision", "pending", "pause_reason")
     original_remaining = {key: record["budget"][key] - record["spent"][key] for key in BUDGET}
+    origin = record.get("pause_origin", "legacy") if record["state"] == "paused" else None
+    kind = {"operator": "user_paused", "planner": "awaiting_project", "fault": "requires_reconciliation",
+            "legacy": "unknown_pause"}.get(origin)
+    if record["state"] == "budget_exhausted":
+        kind = "budget_exhausted"
+    condition = {"user_paused": "operator_resume", "awaiting_project": "verify_project_checkpoint",
+                 "requires_reconciliation": "verify_original_receipt", "unknown_pause": "verify_original_pause",
+                 "budget_exhausted": "verify_authorization"}.get(kind)
     return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
+            "pause_origin": origin, "pause_kind": kind, "resume_condition": condition,
+            "reserved_hyperopt_epochs": record["spent"]["hyperopt_epochs"] +
+                sum(item.get("spent", 0) for item in record.get("grants", [])),
             "budget_remaining": original_remaining, "authorized_budget_remaining": _remaining(record),
             "grants": record.get("grants", []), "granted_budget_remaining": granted_remaining(record)}
 
 
-def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: str | None) -> dict[str, Any]:
+def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: str | None, *,
+              expected_revision: int | None = None, expected_request_sha256: str | None = None) -> dict[str, Any]:
+    guarded = expected_revision is not None or expected_request_sha256 is not None
+    if guarded and (settings is None or type(expected_revision) is not int or expected_revision < 0
+                    or not isinstance(expected_request_sha256, str) or not DIGEST.fullmatch(expected_request_sha256)):
+        raise ValidationError("Conditional recovery requires the exact revision and request SHA-256.")
     while True:
         record = store.loop_get(task)
         if record is None:
             raise ValidationError("No research loop is registered for this task.")
+        if guarded and (record["state"] != "paused" or record["revision"] != expected_revision
+                        or record.get("pause_origin") != "planner" or record.get("pending")
+                        or (record.get("decision") or {}).get("action") != "pause"
+                        or (record.get("decision") or {}).get("request_sha256") != expected_request_sha256):
+            raise ValidationError("The saved planner checkpoint changed. Inspect the current pause before recovery.")
         if settings is not None:
             if record["state"] not in {"paused", "active"}:
                 raise ValidationError("Only an active or paused research loop can be resumed.")
@@ -270,15 +291,18 @@ def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: 
             _evidence_identity(store, record)
             if record["state"] == "active":
                 break
-            updates = {"state": "active", "pause_reason": None, "claim": None}
+            updates = {"state": "active", "pause_reason": None, "pause_origin": None, "claim": None}
         else:
-            if record["state"] == "paused":
+            why = _text(reason or "user_paused", "pause reason")
+            if record["state"] == "paused" and record.get("pause_origin") == "operator" and record["pause_reason"] == why:
                 break
-            if record["state"] != "active":
-                raise ValidationError("Only an active research loop can be paused.")
-            updates = {"state": "paused", "pause_reason": _text(reason or "user_paused", "pause reason"), "claim": None}
+            if record["state"] not in {"active", "paused"}:
+                raise ValidationError("Only an active or waiting research loop can be paused.")
+            updates = {"state": "paused", "pause_reason": why, "pause_origin": "operator", "claim": None}
         if store.loop_update(task, record["revision"], {**record, **updates}) is not None:
             break
+        if guarded:
+            raise ValidationError("The saved checkpoint changed during recovery.")
     return loop_status(store, task)
 
 
@@ -359,7 +383,7 @@ def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any]
     if action == "complete":
         updated.update(state="completed")
     elif action == "pause":
-        updated.update(state="paused", pause_reason=response["reason"], step=record["step"] + 1)
+        updated.update(state="paused", pause_origin="planner", pause_reason=response["reason"], step=record["step"] + 1)
     else:
         jobs = response["jobs"]
         if not isinstance(jobs, list) or not 1 <= len(jobs) <= 1000:
@@ -458,7 +482,7 @@ def _tick(store: Store, record: dict[str, Any], settings: WorkerSettings) -> Non
     except (ValidationError, OSError) as exc:
         reason = str(exc) if isinstance(exc, ValidationError) else "Continuation workspace unavailable."
         store.loop_update(claimed["task"], claimed["revision"],
-                          {**claimed, "state": "paused", "pause_reason": reason, "claim": None})
+                          {**claimed, "state": "paused", "pause_origin": "fault", "pause_reason": reason, "claim": None})
 
 
 def advance_loops(store: Store, settings: WorkerSettings) -> list[dict[str, Any]]:
@@ -468,7 +492,7 @@ def advance_loops(store: Store, settings: WorkerSettings) -> list[dict[str, Any]
             _tick(store, record, settings)
         except ValidationError as exc:
             store.loop_update(record["task"], record["revision"],
-                              {**record, "state": "paused", "pause_reason": str(exc), "claim": None})
+                              {**record, "state": "paused", "pause_origin": "fault", "pause_reason": str(exc), "claim": None})
         status = loop_status(store, record["task"])
         if status["revision"] != record["revision"]:
             advanced.append(status)
@@ -495,7 +519,7 @@ def pause_native_error(store: Store, profile: str, job_id: str, error: Validatio
         if any(ref["job_id"] == job_id for ref in record["jobs"]):
             if store.job(job_id)["state"] not in TERMINAL:
                 store.loop_update(record["task"], record["revision"], {
-                    **record, "state": "paused", "pause_reason": str(error), "claim": None,
+                    **record, "state": "paused", "pause_origin": "fault", "pause_reason": str(error), "claim": None,
                 })
             return True
     return False

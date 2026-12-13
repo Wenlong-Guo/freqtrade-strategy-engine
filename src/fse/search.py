@@ -405,7 +405,7 @@ def _plan_search(spec: Mapping[str, Any]) -> dict:
     runs = {}
     for run in spec["runs"]:
         _fields(run, ("choices", "combine", "fold", "seed", "rationale"),
-                ("epochs", "budget", "hyperopt", "admission"))
+                ("epochs", "budget", "hyperopt", "admission", "allocation"))
         if type(run["choices"]) is not dict or not run["choices"]:
             raise SearchError("run choices required")
         choices = tuple(sorted((_identifier(k, "slot"), _identifier(v, "choice")) for k, v in run["choices"].items()))
@@ -455,13 +455,28 @@ def _plan_search(spec: Mapping[str, Any]) -> dict:
                 hyperopt = {**hyperopt, "spaces": spaces}
         elif hyperopt is not None:
             raise SearchError("grid run cannot declare Hyperopt settings")
+        allocation = {}
+        if "allocation" in run:
+            limits = run["allocation"]
+            names = ("minimum", "maximum", "effective_points", "uncovered_paths", "authorized", "time_capacity")
+            _fields(limits, names)
+            minimum, maximum, effective, paths, authorized, capacity = (_integer(limits[k], 1) for k in names)
+            if effective > structure["parameter_points"] or paths > effective:
+                raise SearchError("allocation exceeds the effective search space")
+            bounds = dict(maximum=maximum, effective_points=effective, coverage=max(minimum, paths),
+                          authorized=authorized, time_capacity=capacity)
+            selected = min(bounds.values())
+            if selected < minimum or epochs != selected:
+                raise SearchError("epoch request differs from allocation or is below the declared minimum")
+            allocation["allocation"] = {**limits, "selected": selected,
+                                        "limited_by": [k for k, v in bounds.items() if v == selected]}
         admission = run.get("admission", {"status": "planned"})
         if type(admission) is not dict or admission.get("status") not in {"planned", "admitted", "not_run"}:
             raise SearchError("invalid run admission status")
         if admission["status"] == "not_run" and not isinstance(admission.get("reason"), str):
             raise SearchError("not_run requires a reason")
         planned_feedback = ((epochs - hyperopt["startup_trials"]) // hyperopt["workers"] if epochs else 0)
-        runs[key] = {"key": key, "structure": structure, "fold": fold, "seed": seed, "epochs": epochs,
+        runs[key] = {**allocation, "key": key, "structure": structure, "fold": fold, "seed": seed, "epochs": epochs,
                      "ordinary_backtests": ordinary_budget, "hyperopt_epochs": epochs,
                      "method": method, "rationale": _rationale(run["rationale"]), "hyperopt": hyperopt,
                      "planned_feedback_batches": planned_feedback, "admission": admission,
@@ -871,6 +886,8 @@ def reconcile_search(frozen: Mapping[str, Any], receipts: Iterable[Mapping[str, 
                          "completed_path_identity_missing" if not row["coverage_gap"] and row["trade_path_identity_unavailable"] else
                          "completed" if not row["coverage_gap"] and not row["inflight_ordinary_backtests"] and
                          not row["inflight_hyperopt_epochs"] else "in_progress" if row["admitted"] else "not_admitted")
+        if "allocation" in run:
+            row["allocation"] = run["allocation"]
         row["planned_feedback_batches"] = run["planned_feedback_batches"]
         row["not_run_reason"] = row["not_run_reason"] or run["admission"].get("reason")
         row["remaining_work_reason"] = ("Hyperopt epochs completed but parameter mapping is unverified"

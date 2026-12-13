@@ -5,6 +5,13 @@ description: Plan and reconcile a bounded indicator or parameter search using tr
 
 # Indicator Search
 
+## Evidence and authority
+
+Read the host's training window, reference identity, authorized budget and sampling constraints. Count legal points, triggered combinations, distinct execution paths and timing separately. A change in filled quantity or capital usage may matter even when timing is identical. Verify behavior in the native engine. Separate technical checks from formal epochs and preserve both receipts.
+
+For a meaningful large space, use programmatic sampling. Avoid manual one-point loops. Freeze exact epoch counts and capacity reasons. A missing authorization leaves the design waiting. Invalid evidence blocks search. Reconcile all native outcomes, including duplicate and skipped work, before handing off a single fixed candidate or a documented rejection. Never use a sealed evaluation window for selection.
+
+
 Use this skill after a baseline review identifies a testable mechanism. The installed `fse search` interface plans and freezes bounded searches, emits legal grid points, and reconciles stored jobs or normalized native receipts. Execution, Store authorization, and project input access stay with the trusted FSE host.
 
 ## Work sequence

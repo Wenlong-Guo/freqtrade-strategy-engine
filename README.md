@@ -6,7 +6,13 @@ Each research task defines a goal, a baseline, and acceptance criteria. Every it
 
 The project is under development.
 
-## Research monitoring in 0.4.0
+## Version 0.5.0
+
+A project can audit the five installed skills and their references with `fse doctor --verify-skills`. Install the skills from the same distribution as the CLI. This check compares each managed Markdown file with the bundled SHA-256 inventory after newline normalization. Project-specific skills may coexist under distinct names.
+
+An automatic recovery can require both `--expected-revision` and `--expected-request-sha256` on `loop resume`. Keep the original task and its worker configuration. See [continuation and recovery](skills/fse-loop/references/continuation.md) and [search accounting](skills/fse-search/references/spec-and-accounting.md).
+
+## Research monitoring
 
 Use the [read-only web viewer](WEB.md) for authenticated access to published snapshots.
 The viewer uses the Python standard library. A separate publisher can include verified

@@ -5,6 +5,13 @@ description: Assess whether a Freqtrade strategy candidate has the evidence requ
 
 # Candidate Release Assessment
 
+## Independent decision
+
+Require a fixed candidate, immutable costs, data identity, matching baseline controls and the host's acceptance policy. Compare with the nominated benchmark at each fee and window. Keep lineage deltas diagnostic. A missing control means insufficient evidence. A pending gate means waiting. A failed required check prevents promotion.
+
+Keep training selection, validation and sealed release decisions separate. Record check coverage, causal timing, untested paths, robustness evidence and missing prerequisites. Return the verdict and next owner to the loop. A successful evaluation does not authorize deployment.
+
+
 Use this skill to assess a specific candidate against an explicit release target and its applicable project requirements. Use FSE to retrieve and verify existing backtest evidence. Run mode-specific validation through the strategy project's approved workflow.
 
 ## Assess the candidate

@@ -3,5 +3,7 @@ prune .mypy_cache
 prune .ruff_cache
 prune .fse
 graft tests
+recursive-include skills *.md
+include tools/skill_manifest.py
 graft src/fse/web_static
 global-exclude *.py[cod]

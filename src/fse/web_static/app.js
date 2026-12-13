@@ -37,6 +37,10 @@ const labels = {
   search: "正式搜索",
   extension: "追加搜索",
   study: "固定调研",
+  native_fse_result: "原生 FSE 结果",
+  native_backtest_summary: "原生回测汇总",
+  stored_fse_analysis: "FSE 已存分析",
+  account_review: "独立账户复核",
   fixed_candidate_study: "固定调研",
   long: "多",
   short: "空",
@@ -342,7 +346,7 @@ function overview(rows, t) {
   const active = rows.find((j) => ["running", "claimed"].includes(j.state)) || rows.find(live) || rows[0],
     ok = rows.filter((j) => j.validated === true),
     failures = rows.filter(bad),
-    recent = rows.find((j) => has(j.net_usdt) && j.validated);
+    recent = rows.find((j) => has(j.net_usdt) && j.validated && j.metrics_basis === "account_review");
   const meta = info({
     当前阶段: title(t.phase || active?.progress?.phase || active?.stage),
     决策步数: num(t.step),
@@ -357,6 +361,13 @@ function overview(rows, t) {
     stage(active) +
     block("接续状态", meta, '<a href="#tasks">查看任务</a>') +
     "</div>";
+  if (data.snapshot?.consistent === false || data.export_complete === false) {
+    html += warn(
+      data.snapshot?.consistent === false
+        ? "读取期间事件流发生变化；本页标记为非一致快照，请刷新后核对。"
+        : "快照尚未完整：仍有作业或证据待导出.",
+    );
+  }
   html += totals([
     ["作业总数", rows.length],
     ["已验证", ok.length],
@@ -368,8 +379,29 @@ function overview(rows, t) {
     ["异常作业", failures.length],
   ]);
   html += block("近期作业", ledger(rows.slice(0, 6)), '<a href="#history">全部作业</a>');
-  if (recent) html += block("最近已核验的账户表现", '<div id="latest-chart"></div>', link(recent));
+  const report = t.policy || data.policy || {};
+  html += policyReport(report);
+  if (recent?.metrics_basis === "account_review")
+    html += block("最近已复核的账户权益", '<div id="latest-chart"></div>', link(recent));
   return html;
+}
+function policyReport(report) {
+  const tableRows = (value, keys) =>
+    Array.isArray(value) ? value.map((item) => keys.map((key) => txt(item?.[key]))) : [];
+  const searches = report.searches && typeof report.searches === "object" ? report.searches : {};
+  const searchRows = Object.entries(searches).map(([id, value]) => [
+    esc(id),
+    ...["improved_all_three", "higher_net", "higher_sharpe", "lower_mdd", "baseline_iteration", "parent_improved_all_three"].map((key) => num(value?.[key])),
+  ]);
+  const stability = report.stability && typeof report.stability === "object" ? pretty(report.stability) : "未知";
+  const usage = report.usage && typeof report.usage === "object" ? pretty(report.usage) : "未知";
+  return block(
+    "策略与晋级状态",
+    info({ 基准版本: txt(report.baseline), 政策版本: txt(report.policy_version), 稳定性: stability, "AI 用量": usage }) +
+      table(["待验证机制", "状态", "依据"], tableRows(report.queue, ["mechanism", "state", "reason"])) +
+      table(["复核轮次", "状态", "依据"], tableRows(report.reviews, ["iterations", "state", "reason"])) +
+      table(["搜索", "三项改善", "净利更高", "夏普更高", "回撤更低", "基准轮次", "父版三项改善"], searchRows),
+  );
 }
 function budget(obj) {
   const names = { jobs: "作业", new_candidates: "候选", hyperopt_epochs: "Hyperopt 轮" };
@@ -605,14 +637,51 @@ function detail(j) {
       "作业身份",
       info({
         "作业 ID": esc(j.job_id),
+        对照基准: esc(j.baseline),
         父版本: esc(j.parent),
         评分窗口: txt(j.window),
         单边费率: esc(j.fee),
         核验: j.validated === true ? "通过" : j.validated === false ? "未通过" : "待核对",
+        指标来源: title(j.metrics_basis),
         起止时间: date(j.started_at) + " 至 " + date(j.ended_at),
       }),
     ) +
     "</div>";
+  const validations = j.validations || j.validation_receipts;
+  if (Array.isArray(validations) && validations.length) {
+    html += block(
+      "核验凭证",
+      table(
+        ["名称", "状态", "核验时间", "来源 SHA-256", "回执 SHA-256"],
+        validations.map((v) => [
+          txt(v.name || v.type),
+          v.reported_validated === true ? "通过" : v.reported_validated === false ? "未通过" : txt(v.status),
+          date(v.checked_at),
+          esc(v.source_sha256),
+          esc(v.receipt_sha256),
+        ]),
+        [3, 4],
+      ),
+    );
+  }
+  if (j.receipt && typeof j.receipt === "object") {
+    const receipt = j.receipt;
+    html += block(
+      "作业回执身份",
+      info({
+        "输入 SHA-256": esc(receipt.input_sha256),
+        "结果 SHA-256": esc(receipt.result_sha256),
+        分析记录: num(receipt.analysis_ids?.length),
+        归档文件: num(receipt.artifacts?.length),
+      }) +
+        (Array.isArray(receipt.artifacts) && receipt.artifacts.length
+          ? table(
+              ["类型", "SHA-256", "大小 / bytes"],
+              receipt.artifacts.map((item) => [txt(item.kind), esc(item.sha256), num(item.size_bytes, 0)]),
+            )
+          : ""),
+    );
+  }
   if (j.epochs?.length) {
     const items = [...j.epochs];
     if (j.benchmarks?.length) {
@@ -671,7 +740,7 @@ function detail(j) {
     );
   }
   if (has(j.net_usdt) || has(j.trades)) html += block("账户结果", table(metrics, [values(j)]));
-  if (j.equity?.length) {
+  if (j.equity?.length && j.metrics_basis === "account_review") {
     const series = [{ name: "作业 #" + j.iteration, rows: j.equity }];
     html +=
       block("账户权益 · USDT", chart(series, "equity", "账户权益") + months(j.equity)) +
@@ -722,17 +791,25 @@ function detail(j) {
   if (j.events?.length) html += block("执行事件", events(j.events));
   return html;
 }
-async function read(path) {
-  const response = await fetch(path, { cache: "no-store", credentials: "same-origin" });
+async function read(path, expected) {
+  const headers = expected ? { "X-FSE-Snapshot": expected } : {};
+  const response = await fetch(path, { cache: "no-store", credentials: "same-origin", headers });
+  if (response.status === 409) {
+    setTimeout(() => refresh(true), 200);
+    throw Error("任务数据已更新，正在重新读取总览和明细。");
+  }
   if (!response.ok) throw Error("快照读取失败，HTTP " + response.status);
-  return response.json();
+  const body = await response.json();
+  if (path === "/api/overview") body.snapshotId = response.headers.get("X-FSE-Snapshot");
+  return body;
 }
 async function job(j) {
-  const key = j.job_id;
+  const snapshot = data.snapshotId;
+  const key = (snapshot || data.generated_at) + "/" + j.job_id;
   if (!cache.has(key)) {
     if (cache.size >= 5) cache.delete(cache.keys().next().value);
-    const full = await read("/api/jobs/" + encodeURIComponent(key));
-    if (full.job_id !== key) throw Error("明细身份不匹配");
+    const full = await read("/api/jobs/" + encodeURIComponent(j.job_id), snapshot);
+    if (full.job_id !== j.job_id || snapshot !== data.snapshotId) throw Error("明细身份不匹配");
     cache.set(key, full);
   }
   const full = cache.get(key);
@@ -768,14 +845,14 @@ async function compare(rows) {
     [a, b].map((j) => [link(j), esc(j.fee), txt(j.window), ...values(j)]),
     [2],
   );
-  if (comparable && a !== b) {
+  if (comparable && a !== b && a.metrics_basis === "account_review" && b.metrics_basis === "account_review") {
     const series = (await Promise.all([job(a), job(b)])).map((j) => ({
       name: "#" + j.iteration + " " + j.version,
       rows: j.equity || [],
     }));
     if (series.every((s) => s.rows.length > 1))
       body += chart(series, "equity", "账户权益") + chart(series, "drawdown_pct", "逐时回撤", "%");
-    else body += empty("选中作业尚未同时具备权益曲线");
+    else body += empty("选中作业尚未同时具备已复核的账户权益曲线");
   }
   return head("收益对比", "同窗同费、共享账户。盈亏单位为 USDT。") + block("选择作业", body);
 }
@@ -882,7 +959,7 @@ async function refresh(force = false) {
     const next = await read("/api/overview");
     if (next.schema_version !== 1 || !Array.isArray(next.jobs) || !Array.isArray(next.tasks))
       throw Error("不支持的快照格式");
-    const changed = next.generated_at !== data.generated_at;
+    const changed = next.generated_at !== data.generated_at || next.snapshotId !== data.snapshotId;
     data = next;
     if (!data.tasks.some((t) => t.task === task)) task = data.tasks[0]?.task || "";
     if (force || changed) {
@@ -891,7 +968,15 @@ async function refresh(force = false) {
     }
     const age = Date.now() - moment(data.generated_at);
     $("sync").textContent = "快照 " + date(data.generated_at) + " · 15 秒刷新";
-    notice(!Number.isFinite(age) || age > 90000 ? "快照已过期。当前为历史数据，请核对发布器和连接。" : "");
+    notice(
+      !Number.isFinite(age) || age > 90000
+        ? "快照已过期。当前为历史数据，请核对发布器和连接。"
+        : next.snapshot?.consistent === false
+          ? "快照读取期间事件流发生变化，请刷新核对。"
+          : next.export_complete === false
+            ? "快照尚未完整；部分作业详情或证据待导出。"
+            : "",
+    );
     if (force || changed) {
       const reading =
         document.querySelector("details[open]") || document.activeElement.matches("input,select");

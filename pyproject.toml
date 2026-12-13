@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freqtrade-strategy-engine"
-version = "0.4.0"
+version = "0.5.0"
 description = "Durable task registration and evidence tracking for Freqtrade research"
 readme = "README.md"
 license = "MIT"
@@ -24,7 +24,7 @@ fse = "fse.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fse = ["web_static/*.html", "web_static/*.js", "web_static/*.css", "web_static/*.svg"]
+fse = ["skill_manifest.json", "web_static/*.html", "web_static/*.js", "web_static/*.css", "web_static/*.svg"]
 
 [tool.setuptools.data-files]
 "share/fse/skills/fse" = ["skills/fse/SKILL.md"]
