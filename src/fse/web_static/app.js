@@ -12,6 +12,8 @@ const views = {
   compare: ["收益对比", "M3 3v18h18M7 15l5-7 4 3 5-6M7 18l5-3 4 1 5-5"],
   efficiency: ["搜索效率", "M4 18a10 10 0 1 1 16 0H4Zm8-4 5-6M7 10l1 1M11 6v1"],
   research: ["研究记录", "M4 4h13l3 3v13H4zM8 9h7M8 13h8M8 17h5"],
+  promotion: ["队列与晋级", "M4 5h16M4 12h10M4 19h7M15 17l2 2 5-7"],
+  oversight: ["稳定性与用量", "M2 12h5l3-8 4 16 3-8h5"],
   alerts: ["异常中心", "M12 3 2 20h20L12 3zm0 6v4m0 3v.5"],
 };
 const labels = {
@@ -62,6 +64,15 @@ const labels = {
   retry_wait: "等待重试",
   historical: "历史记录",
   retest: "固定复验",
+  searching: "搜索中",
+  proposed: "已提出",
+  evidence_required: "待补证",
+  validating: "复验中",
+  promising: "待审查",
+  rejected: "已淘汰",
+  unknown: "未分类",
+  double: "双倍费",
+  base: "基础费",
   unavailable: "不可用",
 };
 const has = (v) => v !== null && v !== undefined && v !== "";
@@ -347,7 +358,10 @@ function overview(rows, t) {
     ok = rows.filter((j) => j.validated === true),
     failures = rows.filter(bad),
     recent = rows.find((j) => has(j.net_usdt) && j.validated && j.metrics_basis === "account_review");
+  const report = taskPolicy(t);
   const meta = info({
+    经济基准: txt(report.baseline),
+    最近进展: date(active?.progress?.updated_at || active?.ended_at || active?.started_at),
     当前阶段: title(t.phase || active?.progress?.phase || active?.stage),
     决策步数: num(t.step),
     剩余额度: budget(t.budget_remaining),
@@ -368,6 +382,7 @@ function overview(rows, t) {
         : "快照尚未完整：仍有作业或证据待导出.",
     );
   }
+  if (report.stability) html += totals(continuity(report.stability));
   html += totals([
     ["作业总数", rows.length],
     ["已验证", ok.length],
@@ -379,29 +394,128 @@ function overview(rows, t) {
     ["异常作业", failures.length],
   ]);
   html += block("近期作业", ledger(rows.slice(0, 6)), '<a href="#history">全部作业</a>');
-  const report = t.policy || data.policy || {};
-  html += policyReport(report);
+  if (report.baseline || report.queue) html += policyReport(report, rows);
   if (recent?.metrics_basis === "account_review")
     html += block("最近已复核的账户权益", '<div id="latest-chart"></div>', link(recent));
   return html;
 }
-function policyReport(report) {
-  const tableRows = (value, keys) =>
-    Array.isArray(value) ? value.map((item) => keys.map((key) => txt(item?.[key]))) : [];
-  const searches = report.searches && typeof report.searches === "object" ? report.searches : {};
-  const searchRows = Object.entries(searches).map(([id, value]) => [
-    esc(id),
-    ...["improved_all_three", "higher_net", "higher_sharpe", "lower_mdd", "baseline_iteration", "parent_improved_all_three"].map((key) => num(value?.[key])),
+function taskPolicy(t = data.tasks.find((r) => r.task === task)) {
+  if (t?.policy) return t.policy;
+  const report = data.policy;
+  return report && (report.task ? report.task === task : data.tasks.length === 1) ? report : {};
+}
+function searchReview(j) {
+  const row = taskPolicy().searches?.[j.iteration];
+  return row && row.job === j.job_id && j.task === task ? row : {};
+}
+const ratioText = (n, total) => has(n) ? num(n) + (has(total) ? " / " + num(total) : "") : "—";
+function continuity(s = {}) {
+  return [
+    ["连续健康", duration(s.continuous_seconds)],
+    ["健康目标", duration(s.required_seconds)],
+    ["连续有效接续", ratioText(s.consecutive_decisions, s.required_decisions)],
+    ["已核验正式搜索", num(s.confirmed_searches)],
+    ["已恢复 / 已完成", ratioText(s.historical_archive_count, s.completed_count)],
+  ];
+}
+const checks = {
+  continuous_48h: "连续服务健康", automatic_rejection_handoff: "落选自动换方向",
+  healthy_sample: "健康采样", native_duplicate_audit: "原生作业去重审计",
+  unexplained_idle: "无解释空转审计", agent_polling: "计算期间 AI 轮询审计",
+  fault_injection: "故障恢复演练", session_takeover: "会话接管", three_decisions: "连续有效接续",
+  full_search: "正式搜索闭环", verified_large_search: "大空间搜索核验",
+  archive_complete: "归档恢复", unique_jobs: "作业唯一", unique_requests: "请求唯一", balanced_debits: "额度对账",
+};
+function oversight(report) {
+  const s = report.stability || {}, u = report.usage;
+  return head("稳定性与 AI 用量", esc(report.baseline) + " · " + esc(report.policy_version)) +
+    totals(continuity(s)) +
+    block("服务与研究接续", info({
+      当前阶段: title(s.research_phase), 最近采样: date(s.sampled),
+      健康起点: date(s.continuous_since), 最早验收: date(s.earliest_review),
+      采样缺口: num(s.sampling_gaps), 综合验收: s.clears_release === true ? "通过" : "待核验",
+    }) + (s.issues?.length ? warn(s.issues) : "") +
+      table(["检查项", "结果"], Object.entries(s.checks || {}).map(([key, ok]) =>
+        [esc(checks[key] || key), ok === true ? tag("completed") : "待核验"]))) +
+    block("当前会话", u ? info({
+      会话: txt(u.session), 模型: txt(u.model), 调用次数: num(u.calls), 有效决策: num(u.effective_decisions),
+      "输入 Token（含缓存）": num(u.input_tokens), 缓存输入: num(u.cached_input_tokens),
+      "输出 Token": num(u.output_tokens), 有效上下文: num(u.effective_context),
+      压缩阈值: num(u.configured_compaction), 已观测压缩: num(u.compactions),
+    }) : empty("会话用量未知")) +
+    block("研究接续记录", table(["步骤", "动作", "裁决", "后续受理"],
+      (Array.isArray(s.decisions) ? s.decisions : []).slice(-20).reverse().map((v) =>
+        [num(v.step), txt(v.action), txt(v.verdict), num(v.delivered)])));
+}
+function policyReport(report, rows, full = false) {
+  const find = (n) => rows.find((r) => r.iteration === n);
+  const ref = (n) => find(n) ? link(find(n)) : num(n);
+  const queue = Array.isArray(report.queue) ? report.queue : [];
+  const reviews = Array.isArray(report.reviews) ? report.reviews : [];
+  const searchRows = rows.filter((j) => searchReview(j).job).map((j) => {
+    const r = searchReview(j);
+    return [link(j), ref(r.baseline_iteration), ratioText(r.improved_all_three, r.saved),
+      num(r.higher_net), num(r.higher_sharpe), num(r.lower_mdd), num(r.parent_improved_all_three)];
+  });
+  const reviewRows = (list) => table(["复核作业", "状态", "同费净利润变化 / USDT", "日度夏普变化", "回撤变化 / 百分点", "结论与待办"],
+    list.map((v) => {
+      const deltas = Object.entries(v.deltas || {});
+      const column = (k, scale, digits) => deltas.map(([tier, d]) =>
+        title(tier) + " " + (has(d[k]) ? num(+d[k] * scale, digits) : "—")).join("<br>") || "—";
+      return [(v.iterations || []).map(ref).join("<br>"), title(v.state), column("net_usdt", 1, 2),
+        column("daily_mtm_sharpe", 1, 4), column("mtm_max_drawdown_ratio", 100, 2), txt(v.reason)];
+    }), [5]);
+  return block("研究队列", table(["机制", "状态", "依据"], queue.map((v) =>
+    [txt(v.mechanism), title(v.state), txt(v.reason)]), [0, 2]),
+    full ? "" : '<a href="#promotion">查看全部裁决</a>') +
+    block("相对基准 · " + esc(report.baseline), table(
+      ["搜索", "基准作业", "三项改善 / 保存", "净利润更高", "夏普更高", "回撤更低", "父版归因 · 三项改善"], searchRows)) +
+    block("候选裁决 · " + reviews.length,
+      full ? pageRows("reviews", reviews, reviewRows) : reviewRows(reviews.slice(0, 3)));
+}
+function deltaTable(a, b) {
+  if (a.task !== b.task || a.validated !== true || b.validated !== true || !has(a.window) ||
+      flat(a.window) !== flat(b.window) || !has(a.fee) || a.fee !== b.fee || a.iteration === b.iteration) return "";
+  const keys = ["net_usdt", "cagr_pct", "win_pct", "sharpe", "mdd_pct", "loss_streak", "trades"];
+  return table(["同窗同费", "净利润 / USDT", "年化 / 百分点", "胜率 / 百分点", "夏普", "回撤 / 百分点", "最长连亏", "笔数"],
+    [[link(b) + " 减 " + link(a), ...keys.map((k) => {
+      if (!has(b[k]) || !has(a[k])) return "—";
+      const n = b[k] - a[k];
+      return (n > 0 ? "+" : "") + num(n, k === "sharpe" ? 4 : 2);
+    })]]);
+}
+function distribution(epochs) {
+  const points = epochs.filter((e) => [e.net_usdt, e.mdd_pct].every((n) => has(n) && Number.isFinite(+n)));
+  if (!points.length) return "";
+  const span = (key) => {
+    let min = Infinity, max = -Infinity;
+    for (const p of points) { min = Math.min(min, +p[key]); max = Math.max(max, +p[key]); }
+    return { min, max, at: (v) => max > min ? (v - min) / (max - min) : 0.5 };
+  };
+  const x = span("mdd_pct"), y = span("net_usdt");
+  const bins = new Map();
+  for (const e of epochs) {
+    for (const [k, v] of Object.entries(e.params || e.parameters || {})) {
+      if (!bins.has(k)) bins.set(k, new Map());
+      const counts = bins.get(k), value = flat(v);
+      counts.set(value, (counts.get(value) || 0) + 1);
+    }
+  }
+  const cells = Array.from(bins, ([key, counts]) => [
+    esc(key), num(counts.size), Array.from(counts).sort((a, b) => b[1] - a[1]).slice(0, 4)
+      .map(([v, n]) => esc(v) + " × " + num(n)).join("　"),
   ]);
-  const stability = report.stability && typeof report.stability === "object" ? pretty(report.stability) : "未知";
-  const usage = report.usage && typeof report.usage === "object" ? pretty(report.usage) : "未知";
-  return block(
-    "策略与晋级状态",
-    info({ 基准版本: txt(report.baseline), 政策版本: txt(report.policy_version), 稳定性: stability, "AI 用量": usage }) +
-      table(["待验证机制", "状态", "依据"], tableRows(report.queue, ["mechanism", "state", "reason"])) +
-      table(["复核轮次", "状态", "依据"], tableRows(report.reviews, ["iterations", "state", "reason"])) +
-      table(["搜索", "三项改善", "净利更高", "夏普更高", "回撤更低", "基准轮次", "父版三项改善"], searchRows),
-  );
+  return block("净利润与逐时回撤 · " + num(points.length) + " 轮",
+    '<svg role="img" aria-label="横轴最大回撤，纵轴净利润" viewBox="0 0 800 260" width="100%">' +
+    '<path d="M125 15V220H770" fill="none" stroke="#9fb4c4"/>' +
+    '<g fill="#14334c" font-size="13"><text x="4" y="24">' + num(y.max) + '</text>' +
+    '<text x="4" y="216">' + num(y.min) + '</text><text x="4" y="118">净利润 / USDT</text>' +
+    '<text x="125" y="244">' + pct(x.min) + '</text><text x="414" y="244">最大回撤</text>' +
+    '<text x="770" text-anchor="end" y="244">' + pct(x.max) + '</text></g>' +
+    points.map((e) => '<circle cx="' + (132 + x.at(e.mdd_pct) * 628) + '" cy="' +
+      (214 - y.at(e.net_usdt) * 193) + '" r="3" fill="#007a71" opacity="0.56"><title>' +
+      esc(e.epoch) + " 轮 · " + num(e.net_usdt) + " USDT · " + pct(e.mdd_pct) + '</title></circle>').join("") +
+    '</svg>' + table(["参数", "取值数", "最常见取值及次数"], cells, [0, 2]));
 }
 function budget(obj) {
   const names = { jobs: "作业", new_candidates: "候选", hyperopt_epochs: "Hyperopt 轮" };
@@ -482,6 +596,7 @@ function efficiency(rows) {
         [
           "作业",
           "阶段",
+          "基准三项改善 / 保存",
           "保存轮数",
           "唯一参数",
           "有效覆盖",
@@ -491,16 +606,18 @@ function efficiency(rows) {
           "原生跳过",
           "进出场路径",
           "仓位路径",
-          "超过父版",
+          "父版归因 · 改善数",
           "组 / 小时",
           "耗时 / 有效候选",
         ],
         runs.map((j) => {
+          const r = searchReview(j), better = r.improved_all_three;
           const f = j.efficiency || {},
             n = j.progress?.epochs;
           return [
             link(j),
             title(j.stage),
+            ratioText(better, r.saved),
             num(n),
             num(f.unique),
             f.space > 0 && has(f.unique) ? pct((f.unique / f.space) * 100) : "—",
@@ -510,9 +627,9 @@ function efficiency(rows) {
             num(f.skipped),
             num(f.entry_paths),
             num(f.size_paths),
-            num(f.better),
+            num(r.parent_improved_all_three ?? f.better),
             num(f.per_hour),
-            f.better > 0 ? duration((moment(j.ended_at) - moment(j.started_at)) / 1000 / f.better) : "—",
+            better > 0 ? duration((moment(j.ended_at) - moment(j.started_at)) / 1000 / better) : "—",
           ];
         }),
       ),
@@ -637,7 +754,7 @@ function detail(j) {
       "作业身份",
       info({
         "作业 ID": esc(j.job_id),
-        对照基准: esc(j.baseline),
+        对照基准: esc(taskPolicy().baseline || j.baseline),
         父版本: esc(j.parent),
         评分窗口: txt(j.window),
         单边费率: esc(j.fee),
@@ -695,6 +812,7 @@ function detail(j) {
         ) + "<p>" + txt(j.analysis) + "</p>",
       );
     }
+    html += distribution(items);
     const field = filters.sort || "epoch";
     items.sort((a, b) =>
       ["net_usdt", "sharpe"].includes(field) ? b[field] - a[field] : a[field] - b[field],
@@ -845,6 +963,7 @@ async function compare(rows) {
     [a, b].map((j) => [link(j), esc(j.fee), txt(j.window), ...values(j)]),
     [2],
   );
+  if (comparable && a !== b) body += deltaTable(a, b);
   if (comparable && a !== b && a.metrics_basis === "account_review" && b.metrics_basis === "account_review") {
     const series = (await Promise.all([job(a), job(b)])).map((j) => ({
       name: "#" + j.iteration + " " + j.version,
@@ -908,6 +1027,8 @@ async function render() {
           )
           .join("");
     else if (view === "efficiency") output = efficiency(rows);
+    else if (view === "oversight") output = oversight(taskPolicy(t));
+    else if (view === "promotion") output = head("队列与晋级", "同窗同费训练复核。父版用于归因。") + policyReport(taskPolicy(t), rows, true);
     else if (view === "research") output = records(rows);
     else if (view === "alerts")
       output =
@@ -944,7 +1065,7 @@ async function render() {
     main.innerHTML = output;
     const latest = $("latest-chart");
     if (latest) {
-      const j = await job(rows.find((j) => has(j.net_usdt) && j.validated));
+      const j = await job(rows.find((j) => has(j.net_usdt) && j.validated && j.metrics_basis === "account_review"));
       if (token === revision)
         latest.innerHTML = chart([{ rows: j.equity || [], name: j.version }], "equity", "账户权益");
     }

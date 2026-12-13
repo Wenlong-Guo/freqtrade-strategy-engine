@@ -1,0 +1,49 @@
+// Run with node --test tests/web_view.cjs. No browser or third-party packages required.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+const source = fs.readFileSync(path.join(__dirname, "../src/fse/web_static/app.js"), "utf8");
+function view(expression, extra = {}) {
+  const sandbox = { ...extra };
+  return vm.runInNewContext(source.slice(0, source.indexOf('window.addEventListener("hashchange"')) + "\n" +
+    'task = "test"; data = { tasks: [{ task }], jobs: [row], policy: report };\n' + expression, sandbox);
+}
+const row = { task: "test", iteration: 7, job_id: "abc", kind: "hyperopt", stage: "search",
+  progress: { epochs: 40 }, efficiency: { better: 6 } };
+const report = { baseline: "control <demo>", searches: {7: {job: "abc", saved: 40, improved_all_three: 29,
+  parent_improved_all_three: 6, baseline_iteration: 1}} };
+test("efficiency uses the matching project target and keeps lineage separate", () => {
+  const html = view("efficiency([row])", { row, report });
+  assert.match(html, /基准三项改善/);
+  assert.match(html, /29 \/ 40/);
+  assert.match(html, /父版归因/);
+  assert.doesNotMatch(view("efficiency([row])", {row: {...row, job_id: "another"}, report}), /29 \/ 40/);
+  assert.doesNotMatch(view("data.tasks.push({ task: 'other' }); efficiency([row])", {row, report}), /29 \/ 40/);
+  assert.doesNotMatch(view("efficiency([row])", {row, report: {}}), /6 \/ 40/);
+});
+test("stable hours use elapsed samples, unmeasured AI usage remains unknown", () => {
+  const r = {...report, stability: {continuous_seconds: 7200, required_seconds: 86400,
+    consecutive_decisions: 0, required_decisions: 4, checks: {archive_complete: false}}};
+  const html = view("oversight(report)", {row, report:r});
+  assert.match(html, /2 小时 0 分/);
+  assert.match(html, /0 \/ 4/);
+  assert.match(html, /未知/);
+  assert.match(html, /待核验/);
+  assert.doesNotMatch(html, /<demo>/);
+});
+test("paired comparison requires a verified matching fee and window", () => {
+  const base = {...row, iteration: 1, window: "a", fee: "low", validated: true, net_usdt: 33};
+  const trial = {...base, iteration: 2, net_usdt: 41};
+  assert.match(view("deltaTable(base,trial)", {row,report,base,trial}), /\+8</);
+  for (const diff of [{window:"b"}, {fee:"high"}, {validated:false}, {task:"other"}])
+    assert.equal(view("deltaTable(base,trial)", {row,report,base,trial:{...trial,...diff}}), "");
+});
+test("scatter keeps zeroes, filters incomplete metrics and escapes parameter keys", () => {
+  const epochs = [{epoch:1,net_usdt:0,mdd_pct:0,params:{"<img>":"x"}},{epoch:2,net_usdt:5,mdd_pct:null}];
+  const html = view("distribution(epochs)", {row,report,epochs});
+  assert.equal((html.match(/<circle /g)||[]).length,1);
+  assert.doesNotMatch(html, /<img>|NaN|Infinity/);
+  assert.equal(view("distribution([])", {row,report}), "");
+});
