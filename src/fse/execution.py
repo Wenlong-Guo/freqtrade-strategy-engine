@@ -413,7 +413,7 @@ def _reconcile_native(store: Store, job: dict[str, Any], work: Path, binary: str
             if process is not None or witness is not None or observed in {"transport", "started"}:
                 pid = (process.pid if process is not None else witness) if runner is None else None
                 confirm_launch(pid)
-    if process is not None:
+    if process is not None and remote_action != "reconcile":
         _progress(store, job, "native_dispatch" if dispatch_status(marker) == "transport" else "native_execution",
                   status="submitting" if dispatch_status(marker) == "transport" else "running")
     failure = dispatch_status(marker) == "launcher_failed"
@@ -431,6 +431,8 @@ def _reconcile_native(store: Store, job: dict[str, Any], work: Path, binary: str
                                        retry_source="fse_unaccepted"):
                     return _launch_failure(store, job, work, "remote_unavailable", failure_stage="native_dispatch")
                 return {**store.result(job_id), "receipt_pending": True}
+            elif code == 65 and remote_action == "reconcile":
+                return _block_collection(store, job, work, "receipt_invalid")
             elif code == 20:
                 if remote_action == "start":
                     return _launch_failure(store, job, work, "remote_rejected", failure_stage="native_dispatch")
@@ -448,6 +450,8 @@ def _reconcile_native(store: Store, job: dict[str, Any], work: Path, binary: str
             collect_code = collect_process.wait()
         except (OSError, ValueError):
             collect_code = 10
+        if collect_code == 65:
+            return _block_collection(store, job, work, "receipt_invalid")
         if collect_code == 20:
             return _block_collection(store, job, work, "receipt_rejected")
         if collect_code != 0:

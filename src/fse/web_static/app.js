@@ -48,6 +48,16 @@ const labels = {
   computing: "计算中",
   blocked: "需处理",
   planning: "研究规划",
+  deciding: "研究决策中",
+  awaiting_decision: "待分析",
+  awaiting_native: "等待原生计算",
+  waiting_recovery: "等待恢复",
+  native_dispatch: "派发中",
+  native_execution: "原生计算中",
+  receipt_collection: "接收回执",
+  retry_wait: "等待重试",
+  historical: "历史记录",
+  retest: "固定复验",
   unavailable: "不可用",
 };
 const has = (v) => v !== null && v !== undefined && v !== "";
@@ -81,7 +91,7 @@ const elapsed = (j) =>
   duration(
     ((moment(j.ended_at) || (live(j) ? moment(data.generated_at) : NaN)) - moment(j.started_at)) / 1000,
   );
-const live = (j) => ["running", "claimed", "queued", "submitted", "prepared"].includes(j?.state);
+const live = (j) => ["running", "claimed", "queued", "submitted"].includes(j?.state);
 const bad = (j) => ["failed", "blocked", "error", "cancelled", "interrupted"].includes(j?.state) || j?.error;
 const tag = (s) =>
   '<span class="pill ' +
@@ -318,7 +328,7 @@ function stage(j) {
     info(
       {
         实际进程: num(p.workers),
-        "CPU 总使用率": pct(p.cpu_pct, 0),
+        "CPU 使用率": pct(p.cpu_pct, 0),
         内存: has(p.memory_mb) ? num(p.memory_mb / 1024, 2) + " GiB" : "—",
         [live(j) ? "预计剩余" : "保存时间"]: live(j) ? duration(p.eta_seconds) : date(j.ended_at).slice(5),
       },
@@ -329,7 +339,7 @@ function stage(j) {
   );
 }
 function overview(rows, t) {
-  const active = rows.find(live) || rows[0],
+  const active = rows.find((j) => ["running", "claimed"].includes(j.state)) || rows.find(live) || rows[0],
     ok = rows.filter((j) => j.validated === true),
     failures = rows.filter(bad),
     recent = rows.find((j) => has(j.net_usdt) && j.validated);
@@ -431,6 +441,7 @@ function efficiency(rows) {
       ["正式搜索", runs.filter((r) => /search|extension|正式|追加/.test(r.stage)).length],
       ["技术验收", runs.filter((r) => /acceptance|验收/.test(r.stage)).length],
       ["普通训练", count(/train|训练/)],
+      ["固定复验", count(/retest|复验/)],
       ["固定调研", count(/study|调研/)],
     ]) +
     block(
@@ -444,6 +455,8 @@ function efficiency(rows) {
           "有效覆盖",
           "重复数",
           "重复率",
+          "与验收重复",
+          "原生跳过",
           "进出场路径",
           "仓位路径",
           "超过父版",
@@ -461,6 +474,8 @@ function efficiency(rows) {
             f.space > 0 && has(f.unique) ? pct((f.unique / f.space) * 100) : "—",
             num(f.duplicates),
             n > 0 && has(f.duplicates) ? pct((f.duplicates / n) * 100) : "—",
+            num(f.pilot_duplicates),
+            num(f.skipped),
             num(f.entry_paths),
             num(f.size_paths),
             num(f.better),
@@ -600,6 +615,17 @@ function detail(j) {
     "</div>";
   if (j.epochs?.length) {
     const items = [...j.epochs];
+    if (j.benchmarks?.length) {
+      html += block(
+        "同窗同费账户复盘",
+        table(
+          ["对象", ...metrics, "自然胜率", "期末结算", "最大盈利波段占比"],
+          j.benchmarks.map((r) => [
+            txt(r.label), ...values(r), pct(r.natural_win_pct), num(r.forced_count), pct(r.largest_block_share_pct),
+          ]),
+        ) + "<p>" + txt(j.analysis) + "</p>",
+      );
+    }
     const field = filters.sort || "epoch";
     items.sort((a, b) =>
       ["net_usdt", "sharpe"].includes(field) ? b[field] - a[field] : a[field] - b[field],
@@ -627,7 +653,7 @@ function detail(j) {
       tools +
         pageRows("epochs", selected, (part) =>
           table(
-            ["轮次", "原生排名", "账户排名", "原生损失", "参数", ...metrics],
+            ["轮次", "原生排名", "账户排名", "原生损失", "参数", ...metrics, "自然胜率", "期末结算", "最大盈利波段占比"],
             part.map((e) => [
               num(e.epoch),
               num(e.rank),
@@ -635,6 +661,9 @@ function detail(j) {
               num(e.loss, 7),
               txt(e.params || e.parameters),
               ...values(e),
+              pct(e.natural_win_pct),
+              num(e.forced_count),
+              pct(e.largest_block_share_pct),
             ]),
             [4],
           ),

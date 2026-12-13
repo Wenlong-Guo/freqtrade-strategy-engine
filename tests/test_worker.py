@@ -144,6 +144,29 @@ class DispatchRecoveryTests(unittest.TestCase):
         reopened = Store(Project.load(self.root))
         self.assertEqual(reopened.result(job["job_id"])["execution"], second["execution"])
 
+    def test_reconciliation_keeps_progress_and_blocks_corrupt_data(self):
+        job = self.submit("remote-reconcile-data")
+        job_id = job["job_id"]
+        options = dict(profile=self.profile, runner=[self.binary, "adapter"], runner_reconciles=True)
+        with patch("fse.execution._remote_worker", return_value=_CompletedProcess(0)) as remote:
+            run_backtest(self.store, job_id, self.binary, **options)
+            path = self.store.project.work_path(job_id) / ".fse-progress.json"
+            path.write_text(encode_json({
+                "schema_version": 1, "job_id": job_id, "input_sha256": job["input_sha256"],
+                "phase": "native_execution", "status": "running", "epochs": 8, "total": 20,
+            }), encoding="ascii")
+            live = run_backtest(self.store, job_id, self.binary, **options)
+            self.assertEqual(remote.call_args.args[2], "reconcile")
+            self.assertEqual(live["execution"]["phase"], "native_execution")
+            self.assertEqual(live["execution"]["epochs"], 8)
+            remote.return_value = _CompletedProcess(65)
+            result = run_backtest(self.store, job_id, self.binary, **options)
+            self.assertEqual(result["execution"]["failure"], "receipt_invalid")
+            self.assertEqual(result["execution"]["status"], "blocked")
+            remote.reset_mock()
+            run_backtest(self.store, job_id, self.binary, **options)
+            remote.assert_not_called()
+
     def test_remote_receipt_rejection_blocks_without_releasing_claim(self):
         job = self.submit("remote-receipt-rejected")
         following = self.submit("remote-following")

@@ -22,7 +22,9 @@ An external runner may atomically publish `.fse-progress.json` in its job direct
 Include `schema_version` 1, `job_id`, `input_sha256`, `phase` and `status`.
 Optional measurements include `epochs`, `total`, `workers`, `cpu_pct`, `memory_mb`
 and `eta_seconds`. The transport treats exit 10 as a retryable refusal before a
-submission was accepted. Exit 20 is a deterministic rejection. Unknown submission
+submission was accepted. Exit 20 is a deterministic rejection. During reconciliation
+or collection, exit 65 marks an invalid receipt and retains the claim for recovery.
+Unknown submission
 outcomes require reconciliation under the original identity. Collection retries
 wait 30, 120 and 300 seconds. A blocked collection preserves its original claim
 and artifacts. Correct the cause, inspect the bound original receipt, then follow
