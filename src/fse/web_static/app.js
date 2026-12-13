@@ -433,7 +433,7 @@ function oversight(report) {
     block("服务与研究接续", info({
       当前阶段: title(s.research_phase), 最近采样: date(s.sampled),
       健康起点: date(s.continuous_since), 最早验收: date(s.earliest_review),
-      采样缺口: num(s.sampling_gaps), 综合验收: s.clears_release === true ? "通过" : "待核验",
+      采样缺口: num(s.sampling_gaps), 运行验收: s.all_measured_checks_passed === true ? "通过" : "待核验",
     }) + (s.issues?.length ? warn(s.issues) : "") +
       table(["检查项", "结果"], Object.entries(s.checks || {}).map(([key, ok]) =>
         [esc(checks[key] || key), ok === true ? tag("completed") : "待核验"]))) +
@@ -470,8 +470,45 @@ function policyReport(report, rows, full = false) {
     full ? "" : '<a href="#promotion">查看全部裁决</a>') +
     block("相对基准 · " + esc(report.baseline), table(
       ["搜索", "基准作业", "三项改善 / 保存", "净利润更高", "夏普更高", "回撤更低", "父版归因 · 三项改善"], searchRows)) +
+    (full ? reviewComparison(report, rows) : "") +
     block("候选裁决 · " + reviews.length,
       full ? pageRows("reviews", reviews, reviewRows) : reviewRows(reviews.slice(0, 3)));
+}
+function reviewComparison(report, rows) {
+  const byId = new Map(rows.map((j) => [j.iteration, j]));
+  const fields = [
+    ["net_usdt", "净利润 / USDT", 2], ["cagr_pct", "复合年化 / %", 2], ["win_pct", "胜率 / %", 2],
+    ["sharpe", "日度盯市年化夏普", 4], ["mdd_pct", "逐时最大回撤 / %", 2],
+    ["loss_streak", "最长连亏", 0], ["trades", "交易次数", 0],
+  ];
+  const valid = (a, b) => a && b && a !== b && a.task === task && b.task === task &&
+    a.validated === true && b.validated === true &&
+    a.metrics_basis === "account_review" && b.metrics_basis === "account_review" &&
+    has(a.fee) && a.fee === b.fee && has(a.window) && flat(a.window) === flat(b.window);
+  const groups = [];
+  for (const review of Array.isArray(report.reviews) ? report.reviews : []) {
+    if (!Array.isArray(review.comparisons)) continue;
+    const pairs = [];
+    for (const ref of review.comparisons) {
+      const a = byId.get(ref.control), b = byId.get(ref.trial), parent = byId.get(ref.parent);
+      if (!valid(a, b)) continue;
+      const p = valid(parent, b) ? parent : null;
+      const delta = (r, k, digits) => {
+        if (!has(r?.[k]) || !has(b[k])) return "—";
+        const n = b[k] - r[k];
+        return (n > 0 ? "+" : "") + num(n, digits);
+      };
+      pairs.push('<h3>' + link(b) + "　单边费率 " + esc(b.fee) + "　基准 " + link(a) +
+        (p ? "　父版 " + link(p) : "") + "</h3>" + table(
+        ["指标", report.baseline || "基准", "候选", "相对基准", "父版归因"],
+        fields.map(([key, label, digits]) =>
+          [label, num(a[key], digits), num(b[key], digits), delta(a, key, digits), delta(p, key, digits)])));
+    }
+    if (pairs.length) groups.push({review, body:pairs.join("")});
+  }
+  if (!groups.length) return "";
+  return block("同窗同费训练对照", '<p>差值为候选减对照。年化收益、胜率、回撤的差值单位为百分点。父版只用于归因。</p>' +
+    pageRows("comparisons", groups, ([g]) => '<p>' + txt(g.review.reason) + '</p>' + g.body, 1));
 }
 function deltaTable(a, b) {
   if (a.task !== b.task || a.validated !== true || b.validated !== true || !has(a.window) ||

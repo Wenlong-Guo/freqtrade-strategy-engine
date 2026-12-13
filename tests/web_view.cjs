@@ -47,3 +47,20 @@ test("scatter keeps zeroes, filters incomplete metrics and escapes parameter key
   assert.doesNotMatch(html, /<img>|NaN|Infinity/);
   assert.equal(view("distribution([])", {row,report}), "");
 });
+test("service stability and independent strategy release remain separate", () => {
+  const s = { clears_release: false, all_measured_checks_passed: true };
+  const html = view("oversight(report)", {row, report: {stability:s}});
+  assert.match(html, /运行验收<\/dt><dd>通过/);
+  assert.doesNotMatch(view("oversight(report)", {row, report:{stability:{clears_release:true}}}), /运行验收<\/dt><dd>通过/);
+});
+test("comparison only pairs project-referenced controls of the verified window and fee", () => {
+  const a = {...row, iteration:1, validated:true, fee:"A", window:"T", net_usdt:12, metrics_basis:"account_review"};
+  const b = {...a, iteration:2, net_usdt:15};
+  const parent = {...a, iteration:3, net_usdt:19};
+  const report = {baseline:"control", reviews:[{comparisons:[{control:1, trial:2, parent:3}]}]};
+  const html = view("reviewComparison(report, group)", {row,report,group:[a,b,parent]});
+  assert.match(html, /\+3</);
+  assert.match(html, /-4</);
+  for (const diff of [{fee:"B"},{validated:false},{task:"other"},{metrics_basis:null}])
+    assert.equal(view("reviewComparison(report, group)", {row,report,group:[a,{...b,...diff},parent]}), "");
+});
