@@ -97,6 +97,17 @@ class LoopGrantTests(unittest.TestCase):
             return json.loads(result.stdout)
         return {"error": result.stderr, "returncode": result.returncode}
 
+    def test_existing_loop_has_no_grant_ledger_until_its_first_grant(self):
+        saved = self.store.loop_get(self.task)
+        del saved["grants"]
+        self.store.loop_update(self.task, saved["revision"], saved)
+        status = loop_status(self.store, self.task)
+        self.assertEqual(status["grants"], [])
+        self.assertEqual(status["authorized_budget_remaining"], status["budget_remaining"])
+        self.assertNotIn("grants", self.store.loop_get(self.task))
+        self.assertFalse(self.grant()["replayed"])
+        self.assertEqual(loop_status(self.store, self.task)["granted_budget_remaining"], 7)
+
     def test_grant_is_additive_audited_and_idempotent(self):
         before = self.store.loop_get(self.task)
         expires = int(time.time()) + 3600

@@ -242,11 +242,11 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
                     phase, next_action = "awaiting_analysis", "read_analysis_and_decide"
                     break
     public = ("task", "profile", "state", "source", "candidate", "hypothesis", "step", "spent", "budget",
-              "anchor_sha256", "grants", "revision", "decision", "pending", "pause_reason")
+              "anchor_sha256", "revision", "decision", "pending", "pause_reason")
     original_remaining = {key: record["budget"][key] - record["spent"][key] for key in BUDGET}
     return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
             "budget_remaining": original_remaining, "authorized_budget_remaining": _remaining(record),
-            "granted_budget_remaining": granted_remaining(record)}
+            "grants": record.get("grants", []), "granted_budget_remaining": granted_remaining(record)}
 
 
 def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: str | None) -> dict[str, Any]:
