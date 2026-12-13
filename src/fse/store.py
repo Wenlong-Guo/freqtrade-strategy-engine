@@ -146,6 +146,7 @@ class ResearchStore(Protocol):
     def loop_register(self, record: dict[str, Any], bindings: Sequence[tuple[str, str, Mapping[str, bytes] | None]] = ()) -> dict[str, Any]: ...
     def loop_update(self, task: str, revision: int, record: dict[str, Any], *, decision: tuple[int, dict[str, Any]] | None = None,
                     stage: Sequence[tuple[Spec, Mapping[str, bytes]]] = (), admit: Sequence[str] = ()) -> dict[str, Any] | None: ...
+    def loop_add_grant(self, task: str, revision: int, record: dict[str, Any], grant: dict[str, Any]) -> dict[str, Any] | None: ...
     def loop_history(self, task: str) -> list[dict[str, Any]]: ...
     def job_identity(self, spec: Spec) -> dict[str, Any]: ...
 
@@ -612,6 +613,54 @@ class Store:
                             "WHERE project_id=? AND task=? AND revision=?",
                         record["state"], encoded, self.project_id, task, revision)
         return {**parse_json(encoded), "revision": revision + 1}
+
+    def loop_add_grant(self, task: str, revision: int, record: dict[str, Any],
+                       grant: dict[str, Any]) -> dict[str, Any] | None:
+        """Append one immutable grant without touching the original loop authorization."""
+        identifier(task, "task")
+        with self._connection(write=True) as db:
+            self._loop_schema(db, write=True)
+            current = self._loop_row(db, task)
+            if current is None or int(current["revision"]) != revision:
+                return None
+            saved = parse_json(current["record"])
+            if record.get("anchor_sha256") != current["anchor_sha256"] or record.get("start_sha256") != saved.get("start_sha256"):
+                raise StoreError("A Hyperopt grant cannot change the original task anchor or start identity.")
+            if saved.get("claim") and saved["claim"].get("expires", 0) > _lease_now():
+                raise StoreError("A continuation claim is in progress; retry the grant after it completes or expires.")
+            grants = list(saved.get("grants", []))
+            for existing in grants:
+                if existing["idempotency_key"] == grant["idempotency_key"]:
+                    if existing["authorization_sha256"] == grant["authorization_sha256"]:
+                        return self._loop_projection(current)
+                    raise StoreError("An idempotency_key is already bound to different authorization bytes.")
+            if record.get("task") != task or record.get("profile") != current["profile"]:
+                raise StoreError("A Hyperopt grant cannot change the task or worker profile.")
+            resume = grant.get("resume_budget_exhausted") is True
+            protected = ("anchor_sha256", "start_sha256", "task", "profile", "budget", "spent", "jobs",
+                         "next_iteration", "candidate", "hypothesis", "versions", "prior_jobs", "source",
+                         "pending", "decision", "claim", "request")
+            if any(record.get(key) != saved.get(key) for key in protected):
+                raise StoreError("A Hyperopt grant may only append to the grant ledger.")
+            if resume:
+                if (saved.get("state") != "budget_exhausted" or record.get("state") != "active"
+                        or record.get("step") != saved.get("step", 0) + 1 or record.get("pause_reason") is not None
+                        or saved.get("pending") is not None):
+                    raise StoreError("Only a safely affordable exhausted decision can be resumed by a grant.")
+            elif any(record.get(key) != saved.get(key) for key in ("step", "state", "pause_reason")):
+                raise StoreError("A Hyperopt grant cannot change loop progress or state.")
+            grants.append(grant)
+            updated = {**saved, "grants": grants}
+            if resume:
+                updated.update(state="active", step=record["step"], pause_reason=None)
+            changed = self._query(
+                db, "UPDATE fse_loops SET revision=revision+1, state=?, record=? "
+                "WHERE project_id=? AND task=? AND revision=?",
+                updated["state"], encode_json(updated), self.project_id, task, revision,
+            )
+            if changed.rowcount != 1:
+                return None
+        return {**updated, "revision": revision + 1}
 
     def loop_history(self, task: str) -> list[dict[str, Any]]:
         identifier(task, "task")

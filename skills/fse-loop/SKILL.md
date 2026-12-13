@@ -17,6 +17,10 @@ Check the project's research authorization, acceptance rules, native route and b
 
 ## Search and verify
 
+Have the worker wait for native results. Invoke the analysis host when evidence needs a decision and return after delivering that decision. Resume from the recorded request after an interruption. Avoid having a model repeatedly poll a running worker.
+
+For a large space with distinct training outcomes, prefer native Hyperopt and freeze the selected parameters before ordinary retests. For a small or repetitive space, enumerate distinct points first. Compare planned, saved and unique trials. If the original epoch budget is insufficient, check for an explicit [additional grant](references/continuation.md#additional-hyperopt-epochs) before continuing. Never create a new task to bypass a limit.
+
 Use `$fse-search` from the project handler or while preparing its next decision. Its `fse search plan`, `freeze`, `grid` and `reconcile` commands work from the strategy project. Bind the chosen inputs and parameters to the next wave. Use ordinary frozen-parameter retests, ablations, neighborhood comparisons and time validation before asking the project to accept a candidate. Keep the final holdout sealed for the release assessment.
 
 The single-iteration flow still uses `fse prepare`, `fse run` or `fse submit`, `fse status --job JOB --result`, `fse analyze` and `fse archive verify`.

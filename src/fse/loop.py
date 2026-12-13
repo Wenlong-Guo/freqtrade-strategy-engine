@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .analysis_runner import MAX_REQUEST_BYTES, _command
 from .execution import _frozen_files, run_backtest, verify_archive
+from .grants import allocate_granted, granted_remaining
 from .loop_history import verify_external
 from .spec import (
     DIGEST,
@@ -42,9 +43,11 @@ def _text(value: Any, name: str) -> str:
     return value
 
 
-def _remaining(record: dict[str, Any]) -> dict[str, int]:
+def _remaining(record: dict[str, Any], *, now: int | None = None) -> dict[str, int]:
     budget, spent = record["budget"], record["spent"]
-    return {key: budget[key] - spent[key] for key in BUDGET}
+    remaining = {key: budget[key] - spent[key] for key in BUDGET}
+    remaining["hyperopt_epochs"] += granted_remaining(record, now=now)
+    return remaining
 
 
 def _input(raw: bytes) -> dict[str, Any]:
@@ -206,7 +209,7 @@ def start_loop(store: Store, settings: WorkerSettings, raw: bytes) -> dict[str, 
         "recipe_sha256": recipe, "require_analysis": settings.continuation["require_analysis"],
         "budget": data["budget"], "spent": spent,
         "source": external, "step": 0, "pending": None, "decision": None, "claim": None,
-        "request": None, "pause_reason": None,
+        "request": None, "pause_reason": None, "grants": [],
     }, bindings)
     return loop_status(store, data["task"])
 
@@ -239,9 +242,11 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
                     phase, next_action = "awaiting_analysis", "read_analysis_and_decide"
                     break
     public = ("task", "profile", "state", "source", "candidate", "hypothesis", "step", "spent", "budget",
-              "revision", "decision", "pending", "pause_reason")
+              "anchor_sha256", "grants", "revision", "decision", "pending", "pause_reason")
+    original_remaining = {key: record["budget"][key] - record["spent"][key] for key in BUDGET}
     return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
-            "budget_remaining": _remaining(record)}
+            "budget_remaining": original_remaining, "authorized_budget_remaining": _remaining(record),
+            "granted_budget_remaining": granted_remaining(record)}
 
 
 def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: str | None) -> dict[str, Any]:
@@ -393,13 +398,19 @@ def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any]
 def _admit(store: Store, record: dict[str, Any]) -> None:
     pending = record["pending"]
     jobs = pending["jobs"]
+    grant_cost = max(0, pending["cost"]["hyperopt_epochs"]
+                    - max(0, record["budget"]["hyperopt_epochs"] - record["spent"]["hyperopt_epochs"]))
+    grants = allocate_granted(record, grant_cost)
+    base_epoch_cost = pending["cost"]["hyperopt_epochs"] - grant_cost
+    spent = {key: record["spent"][key] + pending["cost"][key] for key in BUDGET}
+    spent["hyperopt_epochs"] = record["spent"]["hyperopt_epochs"] + base_epoch_cost
     earlier = record["jobs"] or (record["source"]["jobs"] if record["source"] is not None else [])
     store.loop_update(record["task"], record["revision"], {
         **record, "pending": None, "jobs": jobs, "step": record["step"] + 1,
         "next_iteration": jobs[-1]["iteration"] + 1, "candidate": pending["candidate"],
         "hypothesis": pending["hypothesis"], "prior_jobs": [*record["prior_jobs"], *earlier],
         "versions": list(dict.fromkeys([*record["versions"], pending["candidate"]["version"]])),
-        "spent": {key: record["spent"][key] + pending["cost"][key] for key in BUDGET},
+        "spent": spent, "grants": grants,
     }, admit=[job["job_id"] for job in jobs])
 
 

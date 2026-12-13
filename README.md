@@ -146,6 +146,8 @@ fse loop history --task TASK
 
 Use `fse loop pause --task TASK` and `fse loop resume --task TASK` to control an existing authorization. An analysis host can run `fse worker --continuation-only` alongside a native worker. The [continuation contract](skills/fse-loop/references/continuation.md) defines the callback, budget units and historical references.
 
+To authorize more Hyperopt epochs for an existing task, use `fse loop grant-hyperopt --task TASK --file grant.json` between callbacks. The [grant format](skills/fse-loop/references/continuation.md#additional-hyperopt-epochs) binds the approval to the original project, task and anchor. Job and candidate limits stay fixed.
+
 ## Indicator search
 
 From a strategy directory, use `fse search plan` to count ordered constraints and legal points, `fse search freeze` to pin the training data and budget, and `fse search grid` to enumerate the remaining ordinary backtests for a run. Submit project-prepared specs through the existing native routes. Use `fse search reconcile` with verified external receipts or archived FSE jobs to see plans, admissions, actual grid executions, actual Hyperopt epochs and uncovered evidence. Start from the [search spec](skills/fse-search/references/spec-and-accounting.md).

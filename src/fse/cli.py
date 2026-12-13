@@ -17,6 +17,7 @@ from .execution import (
     run_backtest,
     verify_archive,
 )
+from .grants import grant_hyperopt
 from .loop import loop_status, preflight, set_pause, start_loop
 from .project import Project, available_backends
 from .release import release_report
@@ -77,6 +78,11 @@ def _parser() -> argparse.ArgumentParser:
     source.add_argument("--external", help="external history reference JSON or - for stdin")
     start = loop_commands.add_parser("start", help="authorize a frozen loop for the configured worker")
     start.add_argument("--file", required=True, help="loop input JSON or - for stdin")
+    grant = loop_commands.add_parser("grant-hyperopt", help="add audited, expiring Hyperopt epochs to an existing loop")
+    grant.add_argument("--task", required=True, help="registered loop task identifier")
+    grant.add_argument("--file", required=True, help="grant authorization JSON file or - for stdin")
+    grant.add_argument("--resume", action="store_true",
+                       help="explicitly resume a budget-exhausted loop when its saved request still fits")
     for name in ("status", "history", "pause", "resume"):
         loop_action = loop_commands.add_parser(name)
         loop_action.add_argument("--task", required=True, help="loop task identifier")
@@ -193,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
                 durable = execution_store(store)
                 if args.action == "start":
                     result = start_loop(durable, WorkerSettings.load(durable), _spec_bytes(args.file))
+                elif args.action == "grant-hyperopt":
+                    result = grant_hyperopt(durable, args.task, _spec_bytes(args.file), resume=args.resume)
                 elif args.action == "history":
                     result = {"task": args.task, "decisions": durable.loop_history(args.task)}
                 elif args.action == "status":
