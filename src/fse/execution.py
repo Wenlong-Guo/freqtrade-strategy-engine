@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,139 @@ from .store import ResearchStore, Store, StoreError
 
 NATIVE_SOURCE = "freqtrade_closed_trades"
 GATE_OPERATORS = {"<": operator.lt, "<=": operator.le, "==": operator.eq, ">=": operator.ge, ">": operator.gt}
+REMOTE_PROGRESS = ".fse-progress.json"
+RECEIPT_READY = ".fse-receipt-ready.json"
+COUNTERS = ("epochs", "total", "workers", "cpu_pct", "memory_mb", "eta_seconds")
+
+
+def _progress(store: Store, job: dict[str, Any], phase: str, *, status: str = "running",
+              failure: str | None = None, retryable: bool | None = None, attempt: int | None = None,
+              retry_after_epoch: int | None = None, retry_source: str | None = None,
+              counters: dict[str, Any] | None = None) -> dict[str, Any]:
+    record: dict[str, Any] = {"phase": phase, "status": status,
+                              "updated_at": datetime.now(UTC).isoformat(timespec="seconds")}
+    if failure is not None:
+        record["failure"] = failure
+    if retryable is not None:
+        record["retryable"] = retryable
+    if attempt is not None:
+        record["attempt"] = attempt
+    if retry_after_epoch is not None:
+        record["retry_after_epoch"] = retry_after_epoch
+    if retry_source is not None:
+        record["retry_source"] = retry_source
+    if counters:
+        record.update(counters)
+    try:
+        previous = store.job_progress(job["job_id"]) or {}
+        for key in COUNTERS:
+            if key not in record and key in previous:
+                record[key] = previous[key]
+        if status not in {"waiting", "verifying"} and "attempt" not in record and "attempt" in previous:
+            record["attempt"] = previous["attempt"]
+        return store.update_job_progress(job["job_id"], job["input_sha256"], record)
+    except StoreError:
+        saved = store.result(job["job_id"])
+        if saved["state"] in {"completed", "failed"}:
+            return record
+        # Old stores remain readable; initialize upgrades them to durable progress support.
+        if store.health()["schema_version"] < 7:
+            return record
+        raise
+
+
+def _read_remote_progress(path: Path, job_id: str, input_sha256: str) -> dict[str, Any] | None:
+    try:
+        if path.is_symlink() or path.resolve() != path:
+            raise ValidationError("Remote progress must be a regular file in the bound job workspace.")
+        with path.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            if size > 64 * 1024:
+                raise ValidationError("Remote progress document exceeds 64 KiB.")
+            raw = source.read(size + 1)
+            if len(raw) != size:
+                raise ValidationError("Remote progress document changed while being read.")
+    except FileNotFoundError:
+        return None
+    value = parse_json(raw)
+    allowed = {"schema_version", "job_id", "input_sha256", "phase", "status", "failure", "retryable", "attempt",
+               "retry_after_epoch", "updated_at", "failure_history", *COUNTERS}
+    failure_kinds = {"remote_unavailable", "remote_command_failed", "remote_rejected", "receipt_unavailable",
+                     "receipt_rejected", "receipt_invalid", "receipt_retry_exhausted", "checksum_mismatch",
+                     "capacity_exceeded", "invalid_receipt", "worker_interrupted"}
+    history = value.get("failure_history", []) if isinstance(value, dict) else []
+    if (not isinstance(value, dict) or set(value) - allowed or value.get("schema_version") != 1
+            or value.get("job_id") != job_id or value.get("input_sha256") != input_sha256
+            or value.get("phase") not in {"native_dispatch", "native_execution", "receipt_collection", "archiving"}
+            or value.get("status") not in {"submitting", "running", "waiting", "receiving", "retry_wait", "blocked",
+                                           "receipt_ready", "failed"}
+            or ("failure" in value and value["failure"] not in failure_kinds)
+            or not isinstance(history, list) or len(history) > 20
+            or any(not isinstance(item, dict) or set(item) - {"phase", "status", "failure", "attempt", "updated_at"}
+                   or item.get("phase") not in {"native_dispatch", "native_execution", "receipt_collection", "archiving"}
+                   or item.get("status") not in {"retry_wait", "blocked"}
+                   or item.get("failure") not in failure_kinds
+                   for item in history)
+            or ("attempt" in value and (type(value["attempt"]) is not int or not 1 <= value["attempt"] <= 2**31 - 1))
+            or ("retry_after_epoch" in value and (type(value["retry_after_epoch"]) is not int
+                                                    or value["retry_after_epoch"] < 0))
+            or ("updated_at" in value and (not isinstance(value["updated_at"], str) or len(value["updated_at"]) > 64))
+            or ("retryable" in value and type(value["retryable"]) is not bool)
+            or any(key in value and (type(value[key]) is not int or value[key] < 0)
+                   for key in ("epochs", "total", "workers", "eta_seconds"))
+            or any(key in value and value[key] > 2**31 - 1 for key in ("epochs", "total", "eta_seconds"))
+            or ("workers" in value and value["workers"] > 1024)
+            or any(key in value and (type(value[key]) not in (int, Decimal) or not Decimal(value[key]).is_finite()
+                                     or value[key] < 0 or value[key] > 2**31 - 1)
+                   for key in ("cpu_pct", "memory_mb"))
+            or ("cpu_pct" in value and value["cpu_pct"] > 100)):
+        raise ValidationError("Remote progress document is malformed or contains unsafe fields.")
+    return {key: value[key] for key in ("phase", "status", "failure", "retryable", "attempt",
+                                        "retry_after_epoch", "updated_at", "failure_history", *COUNTERS)
+            if key in value}
+
+
+def _receipt_ready(path: Path, job_id: str, input_sha256: str) -> bool:
+    try:
+        if path.is_symlink() or path.resolve() != path:
+            return False
+        with path.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            if size > 4096:
+                return False
+            raw = source.read(size + 1)
+            if len(raw) != size:
+                return False
+        marker = parse_json(raw)
+    except (FileNotFoundError, OSError, ValidationError):
+        return False
+    return (isinstance(marker, dict) and set(marker) == {"schema_version", "job_id", "input_sha256"}
+            and marker["schema_version"] == 1 and marker["job_id"] == job_id
+            and marker["input_sha256"] == input_sha256)
+
+
+def _block_collection(store: Store, job: dict[str, Any], work: Path, reason: str) -> dict[str, Any]:
+    progress = _progress(store, job, "receipt_collection", status="blocked", failure=reason, retryable=False)
+    local_progress = {key: progress[key] for key in ("phase", "status", "failure", "retryable", "attempt",
+                                                       "updated_at", "failure_history", *COUNTERS)
+                      if key in progress}
+    _atomic_write(work / REMOTE_PROGRESS, encode_json({"schema_version": 1, "job_id": job["job_id"],
+                                                        "input_sha256": job["input_sha256"], **local_progress})
+                  .encode("ascii"))
+    return {**store.result(job["job_id"]), "receipt_pending": True, "execution": progress,
+            "work_retained": work.exists()}
+
+
+def _schedule_retry(store: Store, job: dict[str, Any], phase: str, failure: str, *,
+                    retry_source: str | None = None) -> bool:
+    previous = store.job_progress(job["job_id"]) or {}
+    attempt = previous.get("attempt", 0) + 1
+    if attempt > 3:
+        return False
+    delay = (30, 120, 300)[attempt - 1]
+    _progress(store, job, phase, status="retry_wait", failure=failure, retryable=True, attempt=attempt,
+              retry_after_epoch=int(time.time()) + delay, retry_source=retry_source)
+    return True
 
 
 def execution_store(store: ResearchStore) -> Store:
@@ -172,8 +307,9 @@ def _launch(work: Path, marker: Path, runner: list[str] | None) -> subprocess.Po
 
 
 def _launch_failure(store: Store, job: dict[str, Any], work: Path, error: str, *,
-                    expired_lease: str | None = None) -> dict[str, Any]:
-    metadata = {"error": error, "failure_stage": "native_launch" if expired_lease is None else "native_execution"}
+                    expired_lease: str | None = None, failure_stage: str | None = None) -> dict[str, Any]:
+    metadata = {"error": error, "failure_stage": failure_stage or
+                ("native_launch" if expired_lease is None else "native_execution"), "retryable": False}
     partial: dict[str, bytes] = {}
     retain = False
     if expired_lease is not None:
@@ -201,10 +337,63 @@ def _reconcile_native(store: Store, job: dict[str, Any], work: Path, binary: str
     job_id, sha = job["job_id"], job["input_sha256"]
     marker = (work / "out" / LAUNCH_MARKER) if runner is None else (work / ".fse-transport-launch")
     terminal = work / "out" / "terminal.json"
+    remote_progress_path = work / REMOTE_PROGRESS
+    ready_marker = work / RECEIPT_READY
+    saved_progress = store.job_progress(job_id)
+    remote_progress = None
+    if runner is not None and remote_progress_path.exists():
+        try:
+            remote_progress = _read_remote_progress(remote_progress_path, job_id, sha)
+        except ValidationError:
+            return _block_collection(store, job, work, "receipt_invalid")
+    is_blocked = ((saved_progress is not None and saved_progress.get("status") == "blocked")
+                  or (remote_progress is not None and remote_progress.get("status") == "blocked"))
+    if is_blocked:
+        ready_in_progress = remote_progress is not None and remote_progress.get("status") == "receipt_ready"
+        ready_in_marker = _receipt_ready(ready_marker, job_id, sha)
+        if not (ready_in_progress or ready_in_marker):
+            return {**store.result(job_id), "receipt_pending": True, "execution": saved_progress,
+                    "work_retained": work.exists()}
+        # Supersede the stale blocked adapter state before consuming its one-shot
+        # recovery marker. A restart can recover from either write boundary.
+        ready = {"schema_version": 1, "job_id": job_id, "input_sha256": sha,
+                 "phase": "receipt_collection", "status": "receiving", "retryable": True}
+        _atomic_write(remote_progress_path, encode_json(ready).encode("ascii"))
+        remote_progress = None
+        _progress(store, job, "receipt_collection", status="receiving", retryable=True)
+        if ready_in_marker:
+            with contextlib.suppress(FileNotFoundError):
+                ready_marker.unlink()
+        saved_progress = store.job_progress(job_id)
     if terminal.is_file():
-        return _recover(store, job, work)
+        _progress(store, job, "archiving")
+        try:
+            return _recover(store, job, work)
+        except ValidationError:
+            return _block_collection(store, job, work, "receipt_invalid")
+    if (saved_progress and saved_progress.get("status") == "retry_wait"
+            and saved_progress.get("retryable") is True
+            and saved_progress.get("retry_after_epoch", 0) > int(time.time())):
+        return {**store.result(job_id), "receipt_pending": True}
+    retry_native_dispatch = bool(saved_progress and saved_progress.get("phase") == "native_dispatch"
+                                 and saved_progress.get("retry_source") == "fse_unaccepted")
+    if runner is not None:
+        if remote_progress is not None:
+            _progress(store, job, remote_progress["phase"], status=remote_progress["status"],
+                      failure=remote_progress.get("failure"), retryable=remote_progress.get("retryable"),
+                      attempt=remote_progress.get("attempt"),
+                      retry_after_epoch=remote_progress.get("retry_after_epoch"),
+                      counters={key: remote_progress[key] for key in COUNTERS if key in remote_progress})
+            if (remote_progress["phase"] == "receipt_collection"
+                    and remote_progress["status"] in {"blocked", "failed"}
+                    and remote_progress.get("retryable") is not True):
+                reason = remote_progress.get("failure")
+                return _block_collection(store, job, work,
+                                         reason if reason in {"receipt_rejected", "receipt_invalid"} else "receipt_invalid")
     process = None
-    with store.dispatch_guard(job_id, "native", binding, first=first, reconcile=runner_reconciles) as confirm_launch:
+    remote_action = None
+    with store.dispatch_guard(job_id, "native", binding, first=first, reconcile=runner_reconciles,
+                              retry=retry_native_dispatch) as confirm_launch:
         if confirm_launch is not None:
             if not work.is_dir():
                 with staged_work(work) as staging:
@@ -212,25 +401,87 @@ def _reconcile_native(store: Store, job: dict[str, Any], work: Path, binary: str
             observed = dispatch_status(marker)
             if not terminal.is_file():
                 if runner is not None and runner_reconciles and not first and observed != "launcher_failed":
+                    remote_action = "reconcile"
                     process = _remote_worker(work, runner, "reconcile")
-                elif observed is None:
+                elif observed is None or retry_native_dispatch:
+                    if retry_native_dispatch:
+                        with contextlib.suppress(FileNotFoundError):
+                            marker.unlink()
+                    remote_action = "start" if runner is not None else None
                     process = _launch(work, marker, runner)
             witness = dispatched_process(observed)
             if process is not None or witness is not None or observed in {"transport", "started"}:
                 pid = (process.pid if process is not None else witness) if runner is None else None
                 confirm_launch(pid)
+    if process is not None:
+        _progress(store, job, "native_dispatch" if dispatch_status(marker) == "transport" else "native_execution",
+                  status="submitting" if dispatch_status(marker) == "transport" else "running")
     failure = dispatch_status(marker) == "launcher_failed"
     if process is not None:
         code = wait_for_process(process, store, job_id, "native", binding)
-        if code != 0 and runner is None and work.is_dir() and not terminal.is_file():
-            with contextlib.suppress(FileNotFoundError):
-                failure = mark_dispatch(marker, "launcher_failed")
+        if code != 0 and work.is_dir() and not terminal.is_file():
+            if runner is None:
+                with contextlib.suppress(FileNotFoundError):
+                    failure = mark_dispatch(marker, "launcher_failed")
+            elif code == 10 and dispatch_status(marker) == "transport":
+                # Adapter contract: exit 10 guarantees no native submit was accepted.
+                with contextlib.suppress(FileNotFoundError):
+                    marker.unlink()
+                if not _schedule_retry(store, job, "native_dispatch", "remote_unavailable",
+                                       retry_source="fse_unaccepted"):
+                    return _launch_failure(store, job, work, "remote_unavailable", failure_stage="native_dispatch")
+                return {**store.result(job_id), "receipt_pending": True}
+            elif code == 20:
+                if remote_action == "start":
+                    return _launch_failure(store, job, work, "remote_rejected", failure_stage="native_dispatch")
+                return _block_collection(store, job, work, "receipt_rejected")
+            elif runner is not None:
+                if not _schedule_retry(store, job, "native_execution", "remote_command_failed"):
+                    return _block_collection(store, job, work, "receipt_retry_exhausted")
+                return {**store.result(job_id), "receipt_pending": True}
     if failure:
         return _launch_failure(store, job, work, "launcher_failed")
     if runner and process is None and (work / "request.json").is_file() and not terminal.is_file():
-        with contextlib.suppress(OSError, ValidationError):
-            _remote_worker(work, runner, "collect").wait()
-    recovered = _recover(store, job, work)
+        _progress(store, job, "receipt_collection", status="receiving")
+        try:
+            collect_process = _remote_worker(work, runner, "collect")
+            collect_code = collect_process.wait()
+        except (OSError, ValueError):
+            collect_code = 10
+        if collect_code == 20:
+            return _block_collection(store, job, work, "receipt_rejected")
+        if collect_code != 0:
+            if not _schedule_retry(store, job, "receipt_collection", "receipt_unavailable"):
+                return _block_collection(store, job, work, "receipt_retry_exhausted")
+            return {**store.result(job_id), "receipt_pending": True}
+        try:
+            remote_progress = _read_remote_progress(remote_progress_path, job_id, sha)
+        except ValidationError:
+            return _block_collection(store, job, work, "receipt_invalid")
+        if remote_progress is not None:
+            _progress(store, job, remote_progress["phase"], status=remote_progress["status"],
+                      failure=remote_progress.get("failure"), retryable=remote_progress.get("retryable"),
+                      attempt=remote_progress.get("attempt"),
+                      retry_after_epoch=remote_progress.get("retry_after_epoch"),
+                      counters={key: remote_progress[key] for key in COUNTERS if key in remote_progress})
+            if (remote_progress["phase"] == "receipt_collection"
+                    and remote_progress["status"] in {"blocked", "failed"}
+                    and remote_progress.get("retryable") is not True):
+                reason = remote_progress.get("failure")
+                return _block_collection(store, job, work,
+                                         reason if reason in {"receipt_rejected", "receipt_invalid"} else "receipt_invalid")
+    _progress(store, job, "receipt_collection", status="verifying")
+    try:
+        recovered = _recover(store, job, work)
+    except ValidationError:
+        return _block_collection(store, job, work, "receipt_invalid")
+    if recovered.get("receipt_pending"):
+        _progress(store, job, "native_execution", status="waiting", retryable=True)
+        recovered["execution"] = store.job_progress(job_id)
+    elif recovered.get("state") == "failed":
+        recovered["execution"] = {"phase": recovered.get("native", {}).get("failure_stage", "native_execution"),
+                                  "status": "failed", "failure": recovered.get("native", {}).get("error"),
+                                  "retryable": False}
     if runner is None and recovered.get("receipt_pending"):
         expired = expired_dispatch(store, job_id, "native", binding, f"native-{job_id}", marker)
         if expired is not None:
@@ -251,8 +502,6 @@ def run_backtest(store: Store, job_id: str, executable: str | None = None, *,
     if "queue" in capabilities and profile != store.queued_profile(job_id):
         raise StoreError("Use the job's configured worker route or a prepared local job.")
     work = store.project.work_path(job_id)
-    if (work / "out" / "terminal.json").is_file():
-        return _recover(store, job, work)
     recovering = job["state"] == "claimed"
     if not recovering and (job["state"] == "queued") != (profile is not None):
         raise StoreError("Use the job's configured worker route or a prepared local job.")

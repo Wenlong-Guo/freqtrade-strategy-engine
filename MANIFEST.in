@@ -3,4 +3,5 @@ prune .mypy_cache
 prune .ruff_cache
 prune .fse
 graft tests
+graft src/fse/web_static
 global-exclude *.py[cod]

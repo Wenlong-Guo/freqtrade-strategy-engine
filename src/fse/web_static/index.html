@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>FSE 研究台</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <aside id="rail">
+      <a class="brand" href="#overview"
+        ><img alt="" width="38" height="38" src="/icon.svg" /><strong>FSE <small>研究台</small></strong></a
+      >
+      <nav aria-label="研究导航" id="nav"></nav>
+      <div class="sealed">只读访问<br />研究数据 · 离线评估</div>
+    </aside>
+    <div class="workspace">
+      <header>
+        <label>任务<select id="task" aria-label="任务"></select></label>
+        <span class="clock" id="sync" aria-live="polite">正在同步…</span>
+        <button type="button" id="refresh" title="重新读取快照">刷新</button>
+      </header>
+      <div id="notice" role="status" hidden></div>
+      <main id="content"><p>正在读取研究快照…</p></main>
+      <footer>时间按浏览器本地时区显示。所有收益来自研究记录。空值表示缺少可核验数据。</footer>
+    </div>
+  </body>
+</html>

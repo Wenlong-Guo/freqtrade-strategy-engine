@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,12 +14,21 @@ from test_research import task
 
 from fse.analysis_runner import collect_analysis, prepare_analysis, start_analysis
 from fse.dispatch import workspace_hash
-from fse.execution import enqueue_native, run_backtest
+from fse.execution import _read_remote_progress, enqueue_native, run_backtest
 from fse.native import prepare_workspace, start_worker
 from fse.project import Project
-from fse.spec import Spec, ValidationError, digest, encode_json
+from fse.spec import Spec, ValidationError, digest, encode_json, parse_json
 from fse.store import LEASE_SECONDS, Store, StoreError
 from fse.worker import WorkerSettings, work_once
+
+
+class _CompletedProcess:
+    def __init__(self, code):
+        self.pid = 0
+        self.code = code
+
+    def wait(self):
+        return self.code
 
 
 class AnalysisReceiptTests(unittest.TestCase):
@@ -116,6 +126,147 @@ class DispatchRecoveryTests(unittest.TestCase):
         self.assertEqual(result["native"]["error"], "launcher_failed")
         self.assertNotIn("private detail", encode_json(result))
         self.assertEqual(self.store.next_queued(self.profile), following["job_id"])
+
+    def test_remote_receipt_transport_failure_is_persisted_and_retryable(self):
+        job = self.submit("remote-receipt")
+        runner = [self.binary, "adapter"]
+        with patch("fse.execution._remote_worker", return_value=_CompletedProcess(0)) as remote:
+            first = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+            self.assertTrue(first["receipt_pending"])
+            remote.return_value = _CompletedProcess(10)
+            second = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        self.assertEqual(remote.call_args.args[2], "collect")
+        self.assertEqual(second["state"], "claimed")
+        self.assertEqual(second["execution"]["phase"], "receipt_collection")
+        self.assertEqual(second["execution"]["status"], "retry_wait")
+        self.assertTrue(second["execution"]["retryable"])
+        self.assertEqual(self.store.job(job["job_id"])["state"], "claimed")
+        reopened = Store(Project.load(self.root))
+        self.assertEqual(reopened.result(job["job_id"])["execution"], second["execution"])
+
+    def test_remote_receipt_rejection_blocks_without_releasing_claim(self):
+        job = self.submit("remote-receipt-rejected")
+        following = self.submit("remote-following")
+        runner = [self.binary, "adapter"]
+        process = _CompletedProcess
+        with patch("fse.execution._remote_worker", side_effect=[process(0), process(20)]):
+            run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+            result = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+            self.assertEqual(result["state"], "claimed")
+            self.assertEqual(result["execution"]["status"], "blocked")
+            self.assertEqual(result["execution"]["failure"], "receipt_rejected")
+            self.assertEqual(result["execution"]["failure_history"][-1]["failure"], "receipt_rejected")
+            self.assertTrue(result["work_retained"])
+            blocked = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        self.assertEqual(blocked["execution"]["status"], "blocked")
+        self.assertNotEqual(following["job_id"], job["job_id"])
+        self.assertEqual(self.store.next_queued(self.profile), job["job_id"])
+        with patch("fse.execution._remote_worker") as remote:
+            held = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        remote.assert_not_called()
+        self.assertEqual(held["execution"]["status"], "blocked")
+
+        work = self.store.project.work_path(job["job_id"])
+        (work / ".fse-receipt-ready.json").write_text(encode_json({
+            "schema_version": 1, "job_id": job["job_id"], "input_sha256": job["input_sha256"],
+        }), encoding="ascii")
+        with patch("fse.execution._remote_worker", return_value=process(0)) as remote:
+            resumed = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        self.assertEqual(remote.call_args.args[2], "collect")
+        self.assertTrue(resumed["receipt_pending"])
+        self.assertNotEqual(resumed["execution"]["status"], "blocked")
+
+    def test_retry_exhaustion_blocks_collection_and_retains_claim(self):
+        job = self.submit("remote-retry-exhausted")
+        runner = [self.binary, "adapter"]
+        process = _CompletedProcess
+        binding = (workspace_hash(self.store.project), digest(encode_json([self.binary, runner, False])))
+        self.store.claim_queued(job["job_id"], job["input_sha256"], self.profile, dispatch=binding)
+        work = self.store.project.work_path(job["job_id"])
+        work.mkdir(parents=True)
+        (work / "request.json").write_text("{}", encoding="ascii")
+        (work / ".fse-transport-launch").write_text("transport", encoding="ascii")
+        progress = {"phase": "receipt_collection", "status": "retry_wait", "failure": "receipt_unavailable",
+                    "retryable": True, "attempt": 3, "retry_after_epoch": 0,
+                    "updated_at": "2026-12-13T00:00:00+00:00"}
+        self.store.update_job_progress(job["job_id"], job["input_sha256"], progress)
+        with patch("fse.execution._remote_worker", return_value=process(10)):
+            result = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        self.assertEqual(result["state"], "claimed")
+        self.assertEqual(result["execution"]["status"], "blocked")
+        self.assertEqual(result["execution"]["failure"], "receipt_retry_exhausted")
+        self.assertTrue(result["work_retained"])
+
+    def test_job_bound_progress_receipt_ready_clears_collection_block(self):
+        job = self.submit("remote-progress-clear")
+        runner = [self.binary, "adapter"]
+        process = _CompletedProcess
+        with patch("fse.execution._remote_worker", side_effect=[process(0), process(20)]):
+            run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+            blocked = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        progress_path = self.store.project.work_path(job["job_id"]) / ".fse-progress.json"
+        recovery = parse_json(progress_path.read_bytes())
+        recovery["status"] = "receipt_ready"
+        progress_path.write_text(encode_json(recovery), encoding="ascii")
+        with patch("fse.execution._remote_worker", return_value=process(0)) as remote:
+            resumed = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        self.assertEqual(remote.call_args.args[2], "collect")
+        self.assertEqual(blocked["execution"]["status"], "blocked")
+        self.assertEqual(resumed["state"], "claimed")
+
+    def test_schema_six_postgres_compatible_read_then_init_migrates_progress_table(self):
+        job = self.submit("schema-six-progress")
+        database = sqlite3.connect(self.store.project.sqlite_path())
+        try:
+            with database:
+                database.execute("UPDATE fse_projects SET schema_version=6")
+                database.execute("DROP TABLE fse_job_progress")
+        finally:
+            database.close()
+        old_store = Store(Project.load(self.root))
+        config_path = old_store.project.root / old_store.project.config
+        config_before = config_path.read_bytes()
+        self.assertIsNone(old_store.job_progress(job["job_id"]))
+        self.assertEqual(old_store.result(job["job_id"])["state"], "queued")
+        old_store.initialize()
+        self.assertEqual(old_store.health()["schema_version"], 7)
+        self.assertEqual(old_store.result(job["job_id"])["state"], "queued")
+        self.assertEqual(config_path.read_bytes(), config_before)
+
+    def test_identity_bound_progress_counters_and_history_are_persisted(self):
+        job = self.submit("remote-progress-counters")
+        runner = [self.binary, "adapter"]
+        process = _CompletedProcess
+        with patch("fse.execution._remote_worker", return_value=process(0)):
+            run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        work = self.store.project.work_path(job["job_id"])
+        progress_path = work / ".fse-progress.json"
+        progress_path.write_text(encode_json({
+            "schema_version": 1, "job_id": job["job_id"], "input_sha256": job["input_sha256"],
+            "phase": "native_execution", "status": "running", "epochs": 12, "total": 50,
+            "workers": 4, "cpu_pct": 73.5, "memory_mb": 2048.25, "eta_seconds": 900,
+        }), encoding="ascii")
+        with patch("fse.execution._remote_worker", return_value=process(10)):
+            result = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        self.assertEqual(_read_remote_progress(progress_path, job["job_id"], job["input_sha256"])["epochs"], 12)
+        self.assertEqual(result["execution"]["workers"], 4)
+        self.assertEqual(result["execution"]["cpu_pct"], Decimal("73.5"))
+        with self.assertRaisesRegex(ValidationError, "malformed"):
+            _read_remote_progress(progress_path, job["job_id"], "0" * 64)
+
+    def test_unaccepted_remote_submit_retries_same_claim_after_backoff(self):
+        job = self.submit("remote-submit-retry")
+        runner = [self.binary, "adapter"]
+        process = _CompletedProcess
+        with patch("fse.execution._remote_worker", side_effect=[process(10), process(0)]) as remote, \
+                patch("fse.execution.time.time", side_effect=[1000, 1031]):
+            first = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+            self.assertTrue(first["execution"]["retryable"])
+            second = run_backtest(self.store, job["job_id"], self.binary, profile=self.profile, runner=runner)
+        self.assertEqual([call.args[2] for call in remote.call_args_list], ["start", "start"])
+        self.assertEqual(second["state"], "claimed")
+        self.assertTrue(second["receipt_pending"])
+        self.assertEqual(self.store.job(job["job_id"])["state"], "claimed")
 
     def test_lost_native_process_expires_once_and_keeps_partial_evidence(self):
         job = self.submit("queued-a")

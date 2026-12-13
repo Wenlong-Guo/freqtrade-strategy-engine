@@ -226,13 +226,21 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
     record = store.loop_get(task)
     if record is None:
         raise ValidationError("No research loop is registered for this task.")
-    jobs = [{**ref, "state": store.job(ref["job_id"])["state"]} for ref in record["jobs"]]
+    jobs = []
+    for ref in record["jobs"]:
+        job = store.job(ref["job_id"])
+        progress = store.job_progress(ref["job_id"]) if job["state"] == "claimed" else None
+        jobs.append({**ref, "state": job["state"], **({"execution": progress} if progress is not None else {})})
     phase, next_action = record["state"], None
     if phase == "active":
         if record["pending"] is not None:
             phase, next_action = "decision_saved", "submit"
         elif any(job["state"] not in TERMINAL for job in jobs):
             phase, next_action = "awaiting_native", "reconcile_native"
+            failed_phase = next((job["execution"] for job in jobs
+                                 if job.get("execution", {}).get("status") in {"retry_wait", "blocked"}), None)
+            if failed_phase is not None:
+                phase = "blocked" if failed_phase["status"] == "blocked" else "waiting_recovery"
         elif record["claim"] and record["claim"]["expires"] > int(time.time()):
             phase, next_action = "deciding", "save_decision"
         else:

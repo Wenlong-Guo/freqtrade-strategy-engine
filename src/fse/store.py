@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import sqlite3
 import ssl
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4, uuid5
@@ -22,7 +24,8 @@ QUEUE_SCHEMA_VERSION = 3
 DISPATCH_SCHEMA_VERSION = 4
 LEASE_SCHEMA_VERSION = 5
 LOOP_SCHEMA_VERSION = 6
-SCHEMA_VERSION = LOOP_SCHEMA_VERSION
+PROGRESS_SCHEMA_VERSION = 7
+SCHEMA_VERSION = PROGRESS_SCHEMA_VERSION
 LEASE_SECONDS = 30
 SCHEMA_LOCK = int.from_bytes(b"fse-init", "big")
 SCHEMA = (
@@ -110,6 +113,11 @@ SCHEMA = (
         project_id VARCHAR(36) NOT NULL, task VARCHAR(63) NOT NULL, step BIGINT NOT NULL,
         decision TEXT NOT NULL, PRIMARY KEY (project_id, task, step),
         FOREIGN KEY (project_id, task) REFERENCES fse_loops(project_id, task)
+    )""",
+    """CREATE TABLE IF NOT EXISTS fse_job_progress (
+        project_id VARCHAR(36) NOT NULL, job_id VARCHAR(36) NOT NULL, input_sha256 VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL, progress TEXT NOT NULL, blocked INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, job_id), FOREIGN KEY (project_id, job_id) REFERENCES fse_jobs(project_id, job_id)
     )""",
 )
 JOB_FIELDS = "job_id, task, iteration, state, input_sha256, prepared_at"
@@ -323,6 +331,8 @@ class Store:
             capabilities.append("dispatch_lease")
         if current["schema_version"] >= LOOP_SCHEMA_VERSION:
             capabilities.append("loop")
+        if current["schema_version"] >= PROGRESS_SCHEMA_VERSION:
+            capabilities.append("execution_progress")
         return {
             "ready": True,
             "project": self.project.name,
@@ -778,7 +788,8 @@ class Store:
 
     @contextmanager
     def dispatch_guard(self, job_id: str, stage: str, binding: tuple[str, str], *,
-                       first: bool, reconcile: bool = False) -> Iterator[Callable[[int | None], None] | None]:
+                       first: bool, reconcile: bool = False,
+                       retry: bool = False) -> Iterator[Callable[[int | None], None] | None]:
         """Serialize setup and launch against concurrent terminal archival."""
         with self._connection(write=True) as db:
             current = self._check(db, lock=True)
@@ -791,7 +802,7 @@ class Store:
                     row = self._query(db, "SELECT workspace_sha256, recipe_sha256, launched FROM fse_dispatch "
                                           "WHERE project_id=? AND job_id=? AND stage=?",
                                       self.project_id, job_id, stage).fetchone()
-                    allowed = (row is not None and (reconcile or not row["launched"])
+                    allowed = (row is not None and (reconcile or retry or not row["launched"])
                                and (row["workspace_sha256"], row["recipe_sha256"]) == binding)
 
             def confirm_launch(process_id: int | None = None) -> None:
@@ -889,10 +900,10 @@ class Store:
                 loop = self._loop_row(db, loop_task) if loop_task is not None else None
                 if loop is None or loop["state"] in {"paused", "completed", "budget_exhausted"}:
                     return False
-            active = self._query(db, "SELECT 1 FROM fse_queue q JOIN fse_jobs j "
-                                 "ON q.project_id=j.project_id AND q.job_id=j.job_id "
-                                 "WHERE q.project_id=? AND q.profile=? AND j.state='claimed' LIMIT 1",
-                                 self.project_id, profile).fetchone()
+            active_sql = ("SELECT 1 FROM fse_queue q JOIN fse_jobs j "
+                          "ON q.project_id=j.project_id AND q.job_id=j.job_id "
+                          "WHERE q.project_id=? AND q.profile=? AND j.state='claimed' ")
+            active = self._query(db, active_sql + "LIMIT 1", self.project_id, profile).fetchone()
             if active is not None:
                 return False
             self._bind_dispatch(db, job_id, "native", dispatch)
@@ -955,8 +966,90 @@ class Store:
             self._save_artifacts(db, job_id, records, files)
             self._query(db, "INSERT INTO fse_results(project_id, job_id, result_sha256, result) VALUES (?,?,?,?)",
                         self.project_id, job_id, sha, encoded)
+            if self._check(db)["schema_version"] >= PROGRESS_SCHEMA_VERSION:
+                progress = self._query(db, "SELECT progress FROM fse_job_progress WHERE project_id=? AND job_id=?",
+                                       self.project_id, job_id).fetchone()
+                if progress is not None:
+                    progress_record = {**parse_json(progress["progress"]), "phase": "archiving", "status": "archived",
+                                       "updated_at": datetime.now(UTC).isoformat(timespec="seconds")}
+                    self._query(db, "UPDATE fse_job_progress SET progress=?, updated_at=? "
+                                    "WHERE project_id=? AND job_id=?",
+                                encode_json(progress_record), progress_record["updated_at"], self.project_id, job_id)
             self._job_state(db, cursor, job_id, state)
         return {**result, "result_sha256": sha}
+
+    def update_job_progress(self, job_id: str, input_sha256: str, progress: dict[str, Any]) -> dict[str, Any]:
+        """Persist a safe execution phase for an already claimed frozen job."""
+        allowed = {"phase", "status", "failure", "retryable", "attempt", "retry_after_epoch",
+                   "retry_source", "updated_at", "job_id", "input_sha256", "epochs", "total", "workers",
+                   "cpu_pct", "memory_mb", "eta_seconds"}
+        integer_counters = ("epochs", "total", "workers", "eta_seconds")
+        numeric_counters = ("cpu_pct", "memory_mb")
+        if (set(progress) - allowed
+                or progress.get("phase") not in {"native_dispatch", "native_execution", "receipt_collection", "archiving"}
+                or progress.get("status") not in {"submitting", "running", "waiting", "receiving", "verifying",
+                                                   "retry_wait", "blocked", "receipt_ready", "failed"}
+                or ("failure" in progress and progress["failure"] not in {
+                    "remote_unavailable", "remote_command_failed", "remote_rejected", "receipt_unavailable",
+                    "remote_receipt_unavailable", "remote_receipt_rejected", "receipt_rejected",
+                    "receipt_invalid", "receipt_retry_exhausted", "worker_interrupted"})
+                or ("retryable" in progress and type(progress["retryable"]) is not bool)
+                or ("attempt" in progress and (type(progress["attempt"]) is not int or progress["attempt"] < 1))
+                or ("retry_after_epoch" in progress and type(progress["retry_after_epoch"]) is not int)
+                or ("retry_source" in progress and progress["retry_source"] != "fse_unaccepted")
+                or not isinstance(progress.get("updated_at"), str)
+                or any(key in progress and (type(progress[key]) is not int or progress[key] < 0)
+                       for key in integer_counters)
+                or any(key in progress and progress[key] > 2**31 - 1
+                       for key in ("epochs", "total", "eta_seconds"))
+                or ("workers" in progress and progress["workers"] > 1024)
+                or any(key in progress and (type(progress[key]) not in (int, float, Decimal)
+                                            or not math.isfinite(progress[key]) or progress[key] < 0
+                                            or progress[key] > 2**31 - 1)
+                       for key in numeric_counters)
+                or ("cpu_pct" in progress and progress["cpu_pct"] > 100)
+                or ("job_id" in progress and progress["job_id"] != job_id)
+                or ("input_sha256" in progress and progress["input_sha256"] != input_sha256)):
+            raise StoreError("Invalid native execution progress record.")
+        encoded = encode_json(progress)
+        with self._connection(write=True) as db:
+            self._execution_schema(db, write=True)
+            job = self._frozen_job(db, job_id, input_sha256)
+            if job["state"] != "claimed":
+                raise StoreError("Execution progress requires the original active claim.")
+            current = self._query(db, "SELECT progress FROM fse_job_progress WHERE project_id=? AND job_id=?",
+                                  self.project_id, job_id).fetchone()
+            history = parse_json(current["progress"]).get("failure_history", []) if current is not None else []
+            if progress.get("status") in {"retry_wait", "blocked"} and progress.get("failure"):
+                history = [*history, {key: progress[key] for key in ("phase", "status", "failure", "attempt",
+                                                                       "updated_at") if key in progress}][-20:]
+            saved_progress = {**progress, "job_id": job_id, "input_sha256": input_sha256,
+                              "failure_history": history}
+            encoded = encode_json(saved_progress)
+            blocked = int(progress["status"] == "blocked")
+            conflict = ("ON DUPLICATE KEY UPDATE input_sha256=VALUES(input_sha256), "
+                        "updated_at=VALUES(updated_at), progress=VALUES(progress), blocked=VALUES(blocked)" if self.mysql else
+                        "ON CONFLICT (project_id, job_id) DO UPDATE SET "
+                        "input_sha256=excluded.input_sha256, updated_at=excluded.updated_at, "
+                        "progress=excluded.progress, blocked=excluded.blocked")
+            self._query(db, "INSERT INTO fse_job_progress(project_id, job_id, input_sha256, updated_at, progress, blocked) "
+                            "VALUES (?,?,?,?,?,?) " + conflict,
+                        self.project_id, job_id, input_sha256, progress["updated_at"], encoded, blocked)
+        return saved_progress
+
+    def job_progress(self, job_id: str) -> dict[str, Any] | None:
+        with self._connection() as db:
+            current = self._check(db)
+            if current["schema_version"] < PROGRESS_SCHEMA_VERSION:
+                return None
+            row = self._query(db, "SELECT input_sha256, progress FROM fse_job_progress "
+                                  "WHERE project_id=? AND job_id=?", self.project_id, job_id).fetchone()
+            if row is None:
+                return None
+            job = self._job(db, job_id)
+            if row["input_sha256"] != job["input_sha256"]:
+                raise StoreError("Native progress belongs to another frozen job identity.")
+            return {**parse_json(row["progress"]), "job_id": job_id, "input_sha256": row["input_sha256"]}
 
     def _result(self, db: Any, job_id: str) -> dict[str, Any] | None:
         row = self._query(db, "SELECT result_sha256, result FROM fse_results WHERE project_id=? AND job_id=?",
@@ -973,11 +1066,26 @@ class Store:
             job = self._job(db, job_id)
             result = self._result(db, job_id)
             if result is None:
-                return {"job_id": job_id, "state": job["state"], "input_sha256": job["input_sha256"], "result": None}
+                data = {"job_id": job_id, "state": job["state"], "input_sha256": job["input_sha256"], "result": None}
+                if self._check(db)["schema_version"] >= PROGRESS_SCHEMA_VERSION:
+                    progress = self._query(db, "SELECT input_sha256, progress FROM fse_job_progress "
+                                          "WHERE project_id=? AND job_id=?", self.project_id, job_id).fetchone()
+                    if progress is not None:
+                        if progress["input_sha256"] != job["input_sha256"]:
+                            raise StoreError("Native progress belongs to another frozen job identity.")
+                        data["execution"] = parse_json(progress["progress"])
+                return data
             rows = self._query(db, "SELECT analysis_id, event_cursor FROM fse_analyses "
                                "WHERE project_id=? AND job_id=? ORDER BY event_cursor DESC LIMIT 50",
                                self.project_id, job_id)
             data = {**result, "analyses": [dict(row) for row in rows]}
+            if self._check(db)["schema_version"] >= PROGRESS_SCHEMA_VERSION:
+                progress = self._query(db, "SELECT input_sha256, progress FROM fse_job_progress "
+                                      "WHERE project_id=? AND job_id=?", self.project_id, job_id).fetchone()
+                if progress is not None:
+                    if progress["input_sha256"] != job["input_sha256"]:
+                        raise StoreError("Native progress belongs to another frozen job identity.")
+                    data["execution"] = parse_json(progress["progress"])
             if self._check(db)["schema_version"] >= QUEUE_SCHEMA_VERSION:
                 attempt = self._analysis_attempt(db, job_id)
                 if attempt is not None:

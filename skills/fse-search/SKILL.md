@@ -18,6 +18,23 @@ Use this skill after a baseline review identifies a testable mechanism. The inst
 
 ## Callable API
 
+Before a native submission, classify the frozen design with
+`fse.admission.training_method`. The project supplies its own thresholds and an
+audit of legal parameter digests mapped to normalized order path digests.
+Mark observed inactive points with `None`. Leave unobserved points out.
+Count timing and amount changes separately. Apply quantity rounding, account
+limits, conditional exclusions and execution constraints before counting paths.
+Use deterministic enumeration or a documented screen for smaller spaces.
+Reserve ordinary comparisons for fixed hypotheses and frozen retests.
+For `pending_budget`, `pending_evidence` or `inactive`, save the reason and
+do not submit individual guesses. A planning callback cannot change its own budget.
+
+Freeze different seeds for capability checks, training and any extension. Retain the
+parameter, structure, fee, data and scoring identities across batches. Exclude pilot
+results from selection. Compare realized coverage, repeated points, saved trials and
+native skips. Rebuild each eligible account before making a decision and document
+unexplored regions and the evidence for extending or ending this design.
+
 ```python
 from fse.search import plan_search, freeze_search_budget, reconcile_search
 

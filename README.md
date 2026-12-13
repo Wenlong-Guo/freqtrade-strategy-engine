@@ -6,6 +6,29 @@ Each research task defines a goal, a baseline, and acceptance criteria. Every it
 
 The project is under development.
 
+## Research monitoring in 0.4.0
+
+Use the [read-only web viewer](WEB.md) for authenticated access to published snapshots.
+The viewer uses the Python standard library. A separate publisher can include verified
+account paths, trade records, search coverage, and research decisions. Viewing a snapshot
+never starts a worker or invokes an analysis model.
+
+Initialize an existing store in its original project with `fse init` to enable schema 7
+progress records. Upgrade every worker for the store together. Older stores remain
+readable. Keep the same project, worker settings and queued job identities during upgrades.
+Run `fse doctor` and verify the original job archive after migration.
+
+An external runner may atomically publish `.fse-progress.json` in its job directory.
+Include `schema_version` 1, `job_id`, `input_sha256`, `phase` and `status`.
+Optional measurements include `epochs`, `total`, `workers`, `cpu_pct`, `memory_mb`
+and `eta_seconds`. The transport treats exit 10 as a retryable refusal before a
+submission was accepted. Exit 20 is a deterministic rejection. Unknown submission
+outcomes require reconciliation under the original identity. Collection retries
+wait 30, 120 and 300 seconds. A blocked collection preserves its original claim
+and artifacts. Correct the cause, inspect the bound original receipt, then follow
+the [recovery procedure](skills/fse-loop/SKILL.md). Never repeat native work solely
+to resolve an archive failure.
+
 ## Development preview
 
 The preview supports frozen iterations, native Freqtrade execution, resumable worker queues, evidence archival, and hash-bound analysis. Check the workspace and storage capabilities with `fse doctor`.

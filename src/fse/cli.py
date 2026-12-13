@@ -114,6 +114,22 @@ def _parser() -> argparse.ArgumentParser:
     release.add_argument("--job", required=True, help="candidate holdout backtest job UUID")
     release.add_argument("--file", required=True, help="JSON references to archived evidence, or - for stdin")
     commands.add_parser("mcp", help="serve read-only project tools over MCP stdio")
+    web = commands.add_parser("web", help="export or serve a read-only research viewer")
+    web_actions = web.add_subparsers(dest="web_action", required=True)
+    export = web_actions.add_parser("export", help="publish an allowlisted JSON snapshot")
+    export.add_argument("--directory", required=True, type=Path, help="snapshot output directory")
+    serve = web_actions.add_parser("serve", help="serve the snapshot over authenticated TLS")
+    serve.add_argument("--directory", required=True, type=Path, help="snapshot directory")
+    serve.add_argument("--host", default="127.0.0.1", help="literal IP address to bind (default: loopback)")
+    serve.add_argument("--port", type=int, default=8787, help="HTTPS port (default: 8787)")
+    serve.add_argument("--username", default="viewer", help="Basic authentication username")
+    serve.add_argument("--password-file", required=True, type=Path, help="private file containing one password line")
+    serve.add_argument("--certfile", required=True, type=Path, help="TLS certificate PEM file")
+    serve.add_argument("--keyfile", required=True, type=Path, help="TLS private key PEM file")
+    serve.add_argument("--allow-network", action="append", default=[], metavar="CIDR",
+                       help="allowed client IP or CIDR; repeat to add networks")
+    web_status = web_actions.add_parser("status", help="read the exported snapshot timestamp and counts")
+    web_status.add_argument("--directory", required=True, type=Path, help="snapshot directory")
     return parser
 
 
@@ -161,7 +177,38 @@ def main(argv: list[str] | None = None) -> int:
         root = args.project.resolve(strict=True)
         if not root.is_dir():
             raise ValidationError("Project directory is required.")
-        if args.command == "search":
+        if args.command == "web":
+            if args.web_action == "serve":
+                from .web import serve
+
+                serve(args.directory, host=args.host, port=args.port, username=args.username,
+                      password_file=args.password_file, certfile=args.certfile, keyfile=args.keyfile,
+                      allow_network=args.allow_network)
+                return 0
+            if args.web_action == "export":
+                from .web_export import export_snapshot
+
+                result = export_snapshot(open_store(Project.load(root)), args.directory)
+            else:
+                from .web import resolve_snapshot_root
+                from .web_export import MAX_WEB_FILE_BYTES
+
+                snapshot, snapshot_id = resolve_snapshot_root(args.directory)
+                target = snapshot / "overview.json"
+                if target.is_symlink():
+                    raise ValidationError("Web overview must not be a symbolic link.")
+                target = target.resolve(strict=True)
+                if target.parent != snapshot or target.stat().st_size > MAX_WEB_FILE_BYTES:
+                    raise ValidationError("Web overview is missing or exceeds the 256 MiB limit.")
+                overview = parse_json(target.read_bytes())
+                if not isinstance(overview, dict):
+                    raise ValidationError("Web overview has an invalid schema.")
+                result = {key: overview[key] for key in ("schema_version", "generated_at") if key in overview}
+                result["tasks"] = len(overview.get("tasks", [])) if isinstance(overview.get("tasks", []), list) else 0
+                result["jobs"] = len(overview.get("jobs", [])) if isinstance(overview.get("jobs", []), list) else 0
+                if snapshot_id is not None:
+                    result["snapshot_id"] = snapshot_id
+        elif args.command == "search":
             result = _search(root, args)
         elif args.command == "loop" and args.action == "preflight":
             raw = _spec_bytes(args.external if args.external is not None else args.file)

@@ -1,0 +1,921 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const views = {
+  overview: ["研究总览", "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
+  tasks: ["任务中心", "M8 6H4v15h16V6h-4M8 3h8v5H8zM8 13h8M8 17h5"],
+  history: ["作业历史", "M3 12a9 9 0 1 0 2-6L3 8m0-5v5h5m4-1v6l4 2"],
+  versions: [
+    "策略版本",
+    "M6 7v10m12-9c0 7-12 3-12 9M3 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0M3 19a3 3 0 1 0 6 0a3 3 0 1 0-6 0M15 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+  ],
+  hyperopt: ["Hyperopt", "M5 20V9M12 20V3M19 20v-6M2 20h20"],
+  compare: ["收益对比", "M3 3v18h18M7 15l5-7 4 3 5-6M7 18l5-3 4 1 5-5"],
+  efficiency: ["搜索效率", "M4 18a10 10 0 1 1 16 0H4Zm8-4 5-6M7 10l1 1M11 6v1"],
+  research: ["研究记录", "M4 4h13l3 3v13H4zM8 9h7M8 13h8M8 17h5"],
+  alerts: ["异常中心", "M12 3 2 20h20L12 3zm0 6v4m0 3v.5"],
+};
+const labels = {
+  completed: "已完成",
+  succeeded: "已完成",
+  running: "运行中",
+  claimed: "已领取",
+  failed: "失败",
+  paused: "已暂停",
+  active: "进行中",
+  queued: "排队中",
+  ready: "就绪",
+  pending: "待处理",
+  submitted: "已提交",
+  prepared: "已准备",
+  cancelled: "已取消",
+  budget_exhausted: "额度用尽",
+  training: "训练",
+  ordinary_training: "普通训练",
+  backtest: "回测",
+  hyperopt: "Hyperopt",
+  acceptance: "技术验收",
+  search: "正式搜索",
+  extension: "追加搜索",
+  study: "固定调研",
+  fixed_candidate_study: "固定调研",
+  long: "多",
+  short: "空",
+  collecting: "接收中",
+  archiving: "归档中",
+  reconciling: "核对中",
+  account_review: "账户复算",
+  analyzing: "分析中",
+  computing: "计算中",
+  blocked: "需处理",
+  planning: "研究规划",
+  unavailable: "不可用",
+};
+const has = (v) => v !== null && v !== undefined && v !== "";
+const esc = (v) =>
+  String(has(v) ? v : "—").replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+  );
+const flat = (v) => (typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? ""));
+const txt = (v) => esc(flat(v));
+const title = (v) => esc(labels[v] ?? v);
+const num = (v, d = 2) =>
+  has(v) && Number.isFinite(Number(v))
+    ? Number(v).toLocaleString("zh-CN", { maximumFractionDigits: d })
+    : "—";
+const pct = (v, d = 2) => (has(v) ? num(v, d) + "%" : "—");
+const signed = (v) =>
+  '<span class="' + (v > 0 ? "positive" : v < 0 ? "negative" : "") + '">' + num(v) + "</span>";
+const moment = (v) => (!has(v) ? NaN : typeof v === "number" && v < 1e11 ? v * 1000 : new Date(v).getTime());
+const date = (v) =>
+  Number.isFinite(moment(v)) ? new Date(moment(v)).toLocaleString("sv-SE").slice(0, 19) : "—";
+const duration = (v) =>
+  !has(v) || v < 0 || !Number.isFinite(+v)
+    ? "—"
+    : v < 60
+      ? Math.round(v) + " 秒"
+      : v < 3600
+        ? Math.floor(v / 60) + " 分"
+        : Math.floor(v / 3600) + " 小时 " + Math.floor((v % 3600) / 60) + " 分";
+const elapsed = (j) =>
+  duration(
+    ((moment(j.ended_at) || (live(j) ? moment(data.generated_at) : NaN)) - moment(j.started_at)) / 1000,
+  );
+const live = (j) => ["running", "claimed", "queued", "submitted", "prepared"].includes(j?.state);
+const bad = (j) => ["failed", "blocked", "error", "cancelled", "interrupted"].includes(j?.state) || j?.error;
+const tag = (s) =>
+  '<span class="pill ' +
+  (bad({ state: s })
+    ? "bad"
+    : live({ state: s }) || s === "active"
+      ? "active"
+      : s === "completed" || s === "succeeded"
+        ? "good"
+        : "") +
+  '">' +
+  title(s) +
+  "</span>";
+const link = (j) => '<a href="#job/' + encodeURIComponent(j.job_id) + '">#' + esc(j.iteration) + "</a>";
+const option = (v, t, sel) =>
+  '<option value="' +
+  esc(v) +
+  '"' +
+  (String(sel) === String(v) ? " selected" : "") +
+  ">" +
+  esc(t) +
+  "</option>";
+const empty = (s = "当前快照暂无相关记录") => '<div class="empty">' + esc(s) + "</div>";
+const head = (s, note = "", extra = "") =>
+  '<div class="heading"><div><h1>' +
+  s +
+  "</h1>" +
+  (note ? '<p class="sub">' + note + "</p>" : "") +
+  "</div>" +
+  extra +
+  "</div>";
+const block = (s, body, more = "") =>
+  '<section class="block"><div class="row"><h2>' + s + "</h2>" + more + "</div>" + body + "</section>";
+const info = (obj, wide = true) =>
+  "<dl" +
+  (wide ? ' class="info"' : "") +
+  ">" +
+  Object.entries(obj)
+    .map(([k, v]) => "<div><dt>" + esc(k) + "</dt><dd>" + v + "</dd></div>")
+    .join("")
+    .replace(wide ? /<\/?div>/g : /^$/g, "") +
+  "</dl>";
+const totals = (arr) =>
+  '<div class="lineup">' +
+  arr.map(([n, v]) => "<div><span>" + esc(n) + "</span><b>" + v + "</b></div>").join("") +
+  "</div>";
+const warn = (s) => (s ? '<p class="warning">' + txt(s) + "</p>" : "");
+function table(headers, rows, wrap = []) {
+  if (!rows.length) return empty();
+  return (
+    '<div class="scroll" tabindex="0"><table><thead><tr>' +
+    headers.map((k) => "<th>" + esc(k) + "</th>").join("") +
+    "</tr></thead><tbody>" +
+    rows
+      .map(
+        (cells) =>
+          "<tr>" +
+          cells
+            .map((v, i) => "<td" + (wrap.includes(i) ? ' class="wrap"' : "") + ">" + v + "</td>")
+            .join("") +
+          "</tr>",
+      )
+      .join("") +
+    "</tbody></table></div>"
+  );
+}
+let data = { tasks: [], jobs: [] },
+  task = "",
+  cache = new Map(),
+  revision = 0,
+  loading = false;
+const filters = {};
+function pageRows(key, list, fn, per = 20) {
+  const pages = Math.ceil(list.length / per) || 1;
+  const i = (filters[key] = Math.min(pages, Math.max(1, filters[key] || 1)));
+  const nav =
+    pages > 1
+      ? '<div class="pages"><button data-page="' +
+        key +
+        '" data-delta="-1" ' +
+        (i === 1 ? "disabled" : "") +
+        ">上一页</button>" +
+        i +
+        " / " +
+        pages +
+        " · " +
+        list.length +
+        ' 条<button data-page="' +
+        key +
+        '" data-delta="1" ' +
+        (i === pages ? "disabled" : "") +
+        ">下一页</button></div>"
+      : "";
+  return fn(list.slice((i - 1) * per, i * per)) + nav;
+}
+function picker(key, options, any) {
+  return (
+    '<select aria-label="' +
+    esc(any) +
+    '" data-filter="' +
+    key +
+    '">' +
+    (any ? option("", any, filters[key]) : "") +
+    options.map(([v, t]) => option(v, t, filters[key])).join("") +
+    "</select>"
+  );
+}
+function chart(series, key, caption, unit = "") {
+  const items = series.map((s) =>
+    s.rows.filter((r) => has(r[key]) && isFinite(+r[key]) && isFinite(moment(r.at))),
+  );
+  const all = items.flat();
+  if (all.length < 2) return empty("归档中没有足够的" + caption + "数据");
+  let lo = Infinity,
+    hi = -Infinity,
+    start = Infinity,
+    end = -Infinity;
+  for (const p of all) {
+    lo = Math.min(lo, +p[key]);
+    hi = Math.max(hi, +p[key]);
+    start = Math.min(start, moment(p.at));
+    end = Math.max(end, moment(p.at));
+  }
+  if (lo === hi) {
+    lo -= 1;
+    hi += 1;
+  }
+  const x = (t) => 83 + (680 * (t - start)) / Math.max(end - start, 1),
+    y = (n) => 22 + (185 * (hi - n)) / (hi - lo);
+  let svg = '<svg class="chart" viewBox="0 0 785 245" role="img" aria-label="' + esc(caption) + '">';
+  for (let i = 0; i <= 4; i++) {
+    const n = lo + ((hi - lo) * i) / 4;
+    svg +=
+      '<path class="grid" d="M83 ' +
+      y(n) +
+      'h680"/><text class="axis" x="76" y="' +
+      (y(n) + 4) +
+      '" text-anchor="end">' +
+      num(n, Math.abs(n) > 1000 ? 0 : 2) +
+      unit +
+      "</text>";
+    const t = start + ((end - start) * i) / 4;
+    svg +=
+      '<text class="axis" y="232" x="' +
+      x(t) +
+      '" text-anchor="' +
+      (i === 0 ? "start" : i === 4 ? "end" : "middle") +
+      '">' +
+      date(t).slice(0, 10) +
+      "</text>";
+  }
+  items.forEach((rows, i) => {
+    if (!rows.length) return;
+    const step = Math.max(1, Math.ceil(rows.length / 900)),
+      points = [];
+    for (let p = 0; p < rows.length; p += step) {
+      const bin = rows.slice(p, p + step);
+      let min = bin[0],
+        max = min;
+      for (const r of bin) {
+        if (+r[key] < +min[key]) min = r;
+        if (+r[key] > +max[key]) max = r;
+      }
+      points.push(
+        ...[...new Set([bin[0], min, max, bin.at(-1)])].sort((a, b) => moment(a.at) - moment(b.at)),
+      );
+    }
+    const d = points
+      .map((r, j) => (j ? "L" : "M") + x(moment(r.at)).toFixed(2) + " " + y(+r[key]).toFixed(2))
+      .join("");
+    svg +=
+      '<path d="' +
+      d +
+      '" fill="none" stroke="' +
+      (i ? "#536ac3" : "#007f75") +
+      '" stroke-width="1.8" stroke-linejoin="round"/>';
+  });
+  return (
+    '<div class="legend">' +
+    series
+      .map((s, i) => '<span><i class="series ' + (i ? "two" : "one") + '"></i>' + esc(s.name) + "</span>")
+      .join("") +
+    '</div><div class="plot">' +
+    svg +
+    "</svg></div>"
+  );
+}
+function ledger(rows) {
+  return table(
+    ["作业", "策略版本", "阶段", "状态", "单边费率", "净利润 / USDT", "日度夏普", "回撤", "耗时", "开始时间"],
+    rows.map((j) => [
+      link(j),
+      esc(j.version),
+      title(j.stage || j.kind),
+      tag(j.state),
+      esc(j.fee),
+      signed(j.net_usdt),
+      num(j.sharpe, 4),
+      pct(j.mdd_pct),
+      elapsed(j),
+      date(j.started_at || j.prepared_at),
+    ]),
+  );
+}
+function stage(j) {
+  if (!j) return empty();
+  const p = j.progress || {},
+    ratio = has(p.epochs) && p.total > 0 ? (100 * p.epochs) / p.total : null;
+  return (
+    '<section class="stage"><div class="row"><h2>' +
+    link(j) +
+    "　" +
+    title(j.kind) +
+    " · " +
+    title(j.stage || p.phase || j.state) +
+    "</h2>" +
+    tag(j.state) +
+    '</div><div><div class="row"><strong>' +
+    (has(ratio) ? num(p.epochs) + " <small>/ " + num(p.total) + " 轮</small>" : title(p.phase || j.state)) +
+    '</strong><b class="key">' +
+    (has(ratio) ? pct(ratio, 1) : "") +
+    "</b></div>" +
+    (has(ratio)
+      ? '<progress aria-label="已保存轮次" value="' +
+        Math.max(0, Math.min(100, ratio)) +
+        '" max="100"></progress>'
+      : "") +
+    '<div class="row"><small>' +
+    esc(j.version) +
+    "</small><small>" +
+    (live(j) ? "已运行 " : "耗时 ") +
+    elapsed(j) +
+    "</small></div></div>" +
+    info(
+      {
+        实际进程: num(p.workers),
+        "CPU 总使用率": pct(p.cpu_pct, 0),
+        内存: has(p.memory_mb) ? num(p.memory_mb / 1024, 2) + " GiB" : "—",
+        [live(j) ? "预计剩余" : "保存时间"]: live(j) ? duration(p.eta_seconds) : date(j.ended_at).slice(5),
+      },
+      false,
+    ) +
+    (p.warning ? "<p>" + txt(p.warning) + "</p>" : "") +
+    "</section>"
+  );
+}
+function overview(rows, t) {
+  const active = rows.find(live) || rows[0],
+    ok = rows.filter((j) => j.validated === true),
+    failures = rows.filter(bad),
+    recent = rows.find((j) => has(j.net_usdt) && j.validated);
+  const meta = info({
+    当前阶段: title(t.phase || active?.progress?.phase || active?.stage),
+    决策步数: num(t.step),
+    剩余额度: budget(t.budget_remaining),
+    下一步: txt(t.next_action),
+    授权截止: date(t.deadline),
+  });
+  let html =
+    head("研究总览", esc(t.task), tag(t.state)) +
+    warn(t.pause_reason) +
+    '<div class="split">' +
+    stage(active) +
+    block("接续状态", meta, '<a href="#tasks">查看任务</a>') +
+    "</div>";
+  html += totals([
+    ["作业总数", rows.length],
+    ["已验证", ok.length],
+    ["Hyperopt", rows.filter((r) => r.kind === "hyperopt").length],
+    [
+      "已保存轮次",
+      num(rows.filter((r) => r.kind === "hyperopt").reduce((n, r) => n + (+r.progress?.epochs || 0), 0)),
+    ],
+    ["异常作业", failures.length],
+  ]);
+  html += block("近期作业", ledger(rows.slice(0, 6)), '<a href="#history">全部作业</a>');
+  if (recent) html += block("最近已核验的账户表现", '<div id="latest-chart"></div>', link(recent));
+  return html;
+}
+function budget(obj) {
+  const names = { jobs: "作业", new_candidates: "候选", hyperopt_epochs: "Hyperopt 轮" };
+  return typeof obj === "object" && obj !== null
+    ? Object.entries(obj)
+        .map(([k, v]) => esc(names[k] || k) + " " + txt(v))
+        .join("　")
+    : num(obj);
+}
+function history(rows, view) {
+  const opt = view === "hyperopt",
+    v = view === "versions";
+  if (opt) rows = rows.filter((j) => j.kind === "hyperopt");
+  const opts = (k) => [...new Set(rows.map((r) => r[k]).filter(has))].map((x) => [x, labels[x] || x]);
+  const tools =
+    '<div class="tools"><input type="search" data-query aria-label="查找作业" placeholder="搜索作业编号、版本或身份" value="' +
+    esc(filters.q || "") +
+    '">' +
+    picker("stage", opts("stage"), "全部阶段") +
+    picker("state", opts("state"), "全部状态") +
+    picker("fee", opts("fee"), "全部费率") +
+    "</div>";
+  const list = rows.filter(
+    (j) =>
+      ["stage", "state", "fee"].every((k) => !filters[k] || String(j[k]) === filters[k]) &&
+      [j.iteration, j.version, j.job_id, j.parent, j.kind]
+        .join(" ")
+        .toLowerCase()
+        .includes((filters.q || "").trim().toLowerCase()),
+  );
+  return (
+    head(
+      views[view][0],
+      opt
+        ? "选择作业编号查看每一轮的参数、原生评分和账户排名。"
+        : "点击作业编号查看冻结信息、逐笔交易和研究记录。",
+    ) +
+    block(
+      (v ? "版本记录" : "作业清单") + " · " + list.length,
+      tools +
+        pageRows("jobs", list, (part) =>
+          v
+            ? table(
+                ["作业", "策略版本", "父版本", "阶段", "单边费率", "净利润", "夏普", "回撤", "裁决"],
+                part.map((j) => [
+                  link(j),
+                  esc(j.version),
+                  esc(j.parent),
+                  title(j.stage),
+                  esc(j.fee),
+                  signed(j.net_usdt),
+                  num(j.sharpe, 4),
+                  pct(j.mdd_pct),
+                  txt(j.decision),
+                ]),
+                [8],
+              )
+            : ledger(part),
+        ),
+    )
+  );
+}
+function efficiency(rows) {
+  const runs = rows.filter((r) => r.kind === "hyperopt"),
+    count = (re) => rows.filter((r) => r.kind !== "hyperopt" && re.test(r.stage || "")).length;
+  return (
+    head("搜索效率", "技术验收单列。覆盖率按去重参数与已登记有效空间计算。") +
+    totals([
+      ["正式搜索", runs.filter((r) => /search|extension|正式|追加/.test(r.stage)).length],
+      ["技术验收", runs.filter((r) => /acceptance|验收/.test(r.stage)).length],
+      ["普通训练", count(/train|训练/)],
+      ["固定调研", count(/study|调研/)],
+    ]) +
+    block(
+      "有效覆盖与账户改进",
+      table(
+        [
+          "作业",
+          "阶段",
+          "保存轮数",
+          "唯一参数",
+          "有效覆盖",
+          "重复数",
+          "重复率",
+          "进出场路径",
+          "仓位路径",
+          "超过父版",
+          "组 / 小时",
+          "耗时 / 有效候选",
+        ],
+        runs.map((j) => {
+          const f = j.efficiency || {},
+            n = j.progress?.epochs;
+          return [
+            link(j),
+            title(j.stage),
+            num(n),
+            num(f.unique),
+            f.space > 0 && has(f.unique) ? pct((f.unique / f.space) * 100) : "—",
+            num(f.duplicates),
+            n > 0 && has(f.duplicates) ? pct((f.duplicates / n) * 100) : "—",
+            num(f.entry_paths),
+            num(f.size_paths),
+            num(f.better),
+            num(f.per_hour),
+            f.better > 0 ? duration((moment(j.ended_at) - moment(j.started_at)) / 1000 / f.better) : "—",
+          ];
+        }),
+      ),
+    ) +
+    block(
+      "研究开销",
+      pageRows("cost", rows, (x) =>
+        table(
+          ["作业", "类型", "运行耗时", "计算空闲", "AI 调用", "输入 Token", "缓存输入", "输出 Token"],
+          x.map((j) => {
+            const e = j.efficiency || {};
+            return [
+              link(j),
+              title(j.kind),
+              elapsed(j),
+              duration(e.idle_seconds),
+              num(e.ai_calls),
+              num(e.token_input),
+              num(e.token_cached),
+              num(e.token_output),
+            ];
+          }),
+        ),
+      ),
+    )
+  );
+}
+function records(rows) {
+  return (
+    head("研究记录", "原生验证、研究假设和 AI 裁决按作业关联。") +
+    block(
+      "决策时间线",
+      pageRows(
+        "notes",
+        rows,
+        (part) =>
+          part
+            .map(
+              (j) =>
+                '<article class="article"><h3>' +
+                link(j) +
+                esc(j.version) +
+                tag(j.state) +
+                '</h3><div class="sub">' +
+                date(j.ended_at || j.prepared_at) +
+                " · " +
+                title(j.stage || j.kind) +
+                "</div><p>" +
+                txt(j.decision || j.hypothesis || "完整分析见作业详情") +
+                "</p></article>",
+            )
+            .join("") || empty(),
+        12,
+      ),
+    )
+  );
+}
+function events(arr) {
+  return table(
+    ["时间", "阶段", "记录"],
+    arr.map((e) => [date(e.at), title(e.stage), txt(e.message)]),
+    [2],
+  );
+}
+const pretty = (v) => "<pre>" + esc(JSON.stringify(v, null, 2)) + "</pre>";
+function months(rows) {
+  const month = new Map(),
+    year = new Map();
+  for (const r of rows) {
+    if (!has(r.equity) || !isFinite(moment(r.at))) continue;
+    const d = new Date(moment(r.at)).toISOString().slice(0, 7);
+    month.set(d, +r.equity);
+    year.set(d.slice(0, 4), +r.equity);
+  }
+  const report = (m) => {
+    let last;
+    return table(
+      ["期间 · UTC", "期末权益 / USDT", "较上期末变化", "收益率"],
+      [...m]
+        .map(([d, v]) => {
+          const cells = [
+            esc(d),
+            num(v),
+            has(last) ? signed(v - last) : "—",
+            last > 0 ? pct((v / last - 1) * 100) : "—",
+          ];
+          last = v;
+          return cells;
+        })
+        .reverse(),
+    );
+  };
+  return month.size > 1
+    ? '<details><summary>年度与月度表现</summary><p class="sub">从首个可核对的上期末开始计算。首尾可能是非完整期间。</p>' +
+        report(year) +
+        report(month) +
+        "</details>"
+    : "";
+}
+const metrics = ["净利润 / USDT", "年化收益", "日度夏普", "逐时回撤", "笔数", "胜率", "利润因子", "最长连亏"];
+const values = (r) => [
+  signed(r.net_usdt),
+  pct(r.cagr_pct),
+  num(r.sharpe, 4),
+  pct(r.mdd_pct, 3),
+  num(r.trades),
+  pct(r.win_pct),
+  num(r.profit_factor, 3),
+  num(r.loss_streak),
+];
+function detail(j) {
+  let html =
+    head(
+      "作业 #" + esc(j.iteration),
+      esc(j.version) + " · " + title(j.stage || j.kind),
+      '<a href="#history">返回作业历史</a>',
+    ) +
+    warn(j.error) +
+    '<div class="split">' +
+    stage(j) +
+    block(
+      "作业身份",
+      info({
+        "作业 ID": esc(j.job_id),
+        父版本: esc(j.parent),
+        评分窗口: txt(j.window),
+        单边费率: esc(j.fee),
+        核验: j.validated === true ? "通过" : j.validated === false ? "未通过" : "待核对",
+        起止时间: date(j.started_at) + " 至 " + date(j.ended_at),
+      }),
+    ) +
+    "</div>";
+  if (j.epochs?.length) {
+    const items = [...j.epochs];
+    const field = filters.sort || "epoch";
+    items.sort((a, b) =>
+      ["net_usdt", "sharpe"].includes(field) ? b[field] - a[field] : a[field] - b[field],
+    );
+    const tools =
+      '<div class="tools">' +
+      picker(
+        "sort",
+        [
+          ["epoch", "按原始轮次"],
+          ["rank", "原生排名优先"],
+          ["account_rank", "账户排名优先"],
+          ["net_usdt", "净利润优先"],
+          ["sharpe", "夏普优先"],
+          ["mdd_pct", "回撤较低优先"],
+        ],
+        "",
+      ) +
+      '<input type="number" min="1" data-epoch placeholder="查找轮次" aria-label="查找轮次" value="' +
+      esc(filters.epoch || "") +
+      '"></div>';
+    const selected = items.filter((e) => !filters.epoch || String(e.epoch) === filters.epoch);
+    html += block(
+      "逐轮结果 · " + items.length,
+      tools +
+        pageRows("epochs", selected, (part) =>
+          table(
+            ["轮次", "原生排名", "账户排名", "原生损失", "参数", ...metrics],
+            part.map((e) => [
+              num(e.epoch),
+              num(e.rank),
+              num(e.account_rank),
+              num(e.loss, 7),
+              txt(e.params || e.parameters),
+              ...values(e),
+            ]),
+            [4],
+          ),
+        ),
+    );
+  }
+  if (has(j.net_usdt) || has(j.trades)) html += block("账户结果", table(metrics, [values(j)]));
+  if (j.equity?.length) {
+    const series = [{ name: "作业 #" + j.iteration, rows: j.equity }];
+    html +=
+      block("账户权益 · USDT", chart(series, "equity", "账户权益") + months(j.equity)) +
+      block("逐时回撤", chart(series, "drawdown_pct", "逐时回撤", "%"));
+  }
+  if (j.trade_rows?.length) {
+    const choices = (k) =>
+      [...new Set(j.trade_rows.map((t) => t[k]).filter(has))].map((v) => [v, labels[v] || v]);
+    const list = j.trade_rows.filter((t) =>
+      ["pair", "side", "exit_reason"].every((k) => !filters[k] || t[k] === filters[k]),
+    );
+    html += block(
+      "逐笔交易 · " + list.length,
+      '<div class="tools">' +
+        picker("pair", choices("pair"), "全部交易对") +
+        picker("side", choices("side"), "全部方向") +
+        picker("exit_reason", choices("exit_reason"), "全部退出原因") +
+        "</div>" +
+        pageRows("trades", list, (part) =>
+          table(
+            ["交易对", "方向", "开仓", "平仓", "盈亏 / USDT", "收益率", "退出原因"],
+            part.map((t) => [
+              esc(t.pair),
+              title(t.side),
+              date(t.opened_at),
+              date(t.closed_at),
+              signed(t.profit_usdt),
+              pct(t.profit_pct),
+              esc(t.exit_reason),
+            ]),
+          ),
+        ),
+    );
+  }
+  html += block(
+    "研究假设与裁决",
+    info({
+      假设: txt(j.hypothesis),
+      分析: txt(j.analysis),
+      裁决: txt(j.decision),
+      恢复记录: txt(j.recovery),
+    }) +
+      Object.entries({ 参数: j.parameters, 指标明细: j.metrics, 效率: j.efficiency })
+        .filter(([, v]) => v && Object.keys(v).length)
+        .map(([k, v]) => "<details><summary>" + k + "</summary>" + pretty(v) + "</details>")
+        .join(""),
+  );
+  if (j.events?.length) html += block("执行事件", events(j.events));
+  return html;
+}
+async function read(path) {
+  const response = await fetch(path, { cache: "no-store", credentials: "same-origin" });
+  if (!response.ok) throw Error("快照读取失败，HTTP " + response.status);
+  return response.json();
+}
+async function job(j) {
+  const key = j.job_id;
+  if (!cache.has(key)) {
+    if (cache.size >= 5) cache.delete(cache.keys().next().value);
+    const full = await read("/api/jobs/" + encodeURIComponent(key));
+    if (full.job_id !== key) throw Error("明细身份不匹配");
+    cache.set(key, full);
+  }
+  const full = cache.get(key);
+  return {
+    ...j,
+    ...full,
+    progress: { ...full.progress, ...j.progress },
+    efficiency: { ...full.efficiency, ...j.efficiency },
+  };
+}
+async function compare(rows) {
+  const list = rows.filter((j) => j.validated && has(j.net_usdt));
+  if (list.length < 2) return empty("同一任务至少需要两份已验证的结果");
+  const choices = list.map((j) => [j.job_id, "#" + j.iteration + " " + j.version + " · " + (j.fee || "—")]);
+  const a = list.find((j) => j.job_id === filters.first) || list[0];
+  const b =
+    list.find((j) => j.job_id === filters.second) ||
+    list.find((j) => a !== j && j.fee === a.fee && flat(j.window) === flat(a.window)) ||
+    list[1];
+  filters.first = a.job_id;
+  filters.second = b.job_id;
+  const bar = '<div class="tools">' + picker("first", choices, "") + picker("second", choices, "") + "</div>";
+  const comparable = has(a.window) && has(a.fee) && flat(a.window) === flat(b.window) && a.fee === b.fee;
+  let body =
+    bar +
+    (a === b
+      ? warn("请选择两份不同作业。")
+      : comparable
+        ? ""
+        : warn("窗口或费率不同，或缺少相应证据。仅并列查看，停用叠图。"));
+  body += table(
+    ["作业", "单边费率", "评分窗口", ...metrics],
+    [a, b].map((j) => [link(j), esc(j.fee), txt(j.window), ...values(j)]),
+    [2],
+  );
+  if (comparable && a !== b) {
+    const series = (await Promise.all([job(a), job(b)])).map((j) => ({
+      name: "#" + j.iteration + " " + j.version,
+      rows: j.equity || [],
+    }));
+    if (series.every((s) => s.rows.length > 1))
+      body += chart(series, "equity", "账户权益") + chart(series, "drawdown_pct", "逐时回撤", "%");
+    else body += empty("选中作业尚未同时具备权益曲线");
+  }
+  return head("收益对比", "同窗同费、共享账户。盈亏单位为 USDT。") + block("选择作业", body);
+}
+function notice(message = "") {
+  $("notice").textContent = message;
+  $("notice").hidden = !message;
+}
+async function render() {
+  const token = ++revision;
+  const [path, id] = location.hash.slice(1).split("/");
+  const view = Object.hasOwn(views, path) || path === "job" ? path : "overview";
+  const rows = data.jobs.filter((j) => j.task === task).sort((a, b) => b.iteration - a.iteration);
+  const t = data.tasks.find((r) => r.task === task) || {};
+  const main = $("content");
+  $("nav").innerHTML = Object.entries(views)
+    .map(
+      ([k, [name, icon]]) =>
+        '<a href="#' +
+        k +
+        '" ' +
+        (k === (view === "job" ? "history" : view) ? 'class="on" aria-current="page"' : "") +
+        '><svg aria-hidden="true" viewBox="0 0 24 24"><path d="' +
+        icon +
+        '"/></svg>' +
+        name +
+        "</a>",
+    )
+    .join("");
+  let output;
+  try {
+    if (view === "job") {
+      const row = rows.find((j) => j.job_id === id);
+      output = row ? detail(await job(row)) : empty("此任务中没有对应作业");
+    } else if (view === "overview") output = overview(rows, t);
+    else if (view === "tasks")
+      output =
+        head("任务中心", data.tasks.length + " 个研究任务") +
+        data.tasks
+          .map((x) =>
+            block(
+              esc(x.task),
+              info({
+                目标: txt(x.goal),
+                当前阶段: title(x.phase),
+                决策步数: num(x.step),
+                剩余额度: budget(x.budget_remaining),
+                截止时间: date(x.deadline),
+                下一步: txt(x.next_action),
+                暂停原因: txt(x.pause_reason),
+              }),
+              tag(x.state),
+            ),
+          )
+          .join("");
+    else if (view === "efficiency") output = efficiency(rows);
+    else if (view === "research") output = records(rows);
+    else if (view === "alerts")
+      output =
+        head("异常中心", "异常按原作业留存。展开作业可查看恢复记录。") +
+        warn(t.pause_reason) +
+        block(
+          "需核对的作业",
+          table(
+            ["作业", "状态", "阶段", "异常", "恢复记录"],
+            rows
+              .filter((r) => bad(r) || r.recovery || r.progress?.warning)
+              .map((j) => [
+                link(j),
+                tag(j.state),
+                title(j.progress?.phase || j.stage),
+                txt(j.error || j.progress?.warning),
+                txt(j.recovery),
+              ]),
+            [3, 4],
+          ),
+        ) +
+        block(
+          "事件记录",
+          events(
+            (data.events || [])
+              .filter((e) => !e.task || e.task === task)
+              .slice(-100)
+              .reverse(),
+          ),
+        );
+    else if (view === "compare") output = await compare(rows);
+    else output = history(rows, view);
+    if (token !== revision) return;
+    main.innerHTML = output;
+    const latest = $("latest-chart");
+    if (latest) {
+      const j = await job(rows.find((j) => has(j.net_usdt) && j.validated));
+      if (token === revision)
+        latest.innerHTML = chart([{ rows: j.equity || [], name: j.version }], "equity", "账户权益");
+    }
+  } catch (err) {
+    if (token === revision) notice(err.message);
+  }
+}
+async function refresh(force = false) {
+  if (loading) return;
+  loading = true;
+  try {
+    const next = await read("/api/overview");
+    if (next.schema_version !== 1 || !Array.isArray(next.jobs) || !Array.isArray(next.tasks))
+      throw Error("不支持的快照格式");
+    const changed = next.generated_at !== data.generated_at;
+    data = next;
+    if (!data.tasks.some((t) => t.task === task)) task = data.tasks[0]?.task || "";
+    if (force || changed) {
+      cache.clear();
+      $("task").innerHTML = data.tasks.map((t) => option(t.task, t.task, task)).join("");
+    }
+    const age = Date.now() - moment(data.generated_at);
+    $("sync").textContent = "快照 " + date(data.generated_at) + " · 15 秒刷新";
+    notice(!Number.isFinite(age) || age > 90000 ? "快照已过期。当前为历史数据，请核对发布器和连接。" : "");
+    if (force || changed) {
+      const reading =
+        document.querySelector("details[open]") || document.activeElement.matches("input,select");
+      if (force || !reading) await render();
+    }
+  } catch (err) {
+    notice(err.message + "。保留上次读取的内容。");
+  } finally {
+    loading = false;
+  }
+}
+function reset() {
+  for (const key of Object.keys(filters)) delete filters[key];
+}
+window.addEventListener("hashchange", () => {
+  reset();
+  window.scrollTo(0, 0);
+  render();
+});
+$("task").onchange = (e) => {
+  task = e.target.value;
+  reset();
+  if (location.hash.startsWith("#job/")) location.hash = "#history";
+  else render();
+};
+$("refresh").onclick = () => refresh(true);
+$("content").addEventListener("click", (e) => {
+  const key = e.target.dataset.page;
+  if (key) {
+    filters[key] += Number(e.target.dataset.delta);
+    render();
+  }
+});
+$("content").addEventListener("change", (e) => {
+  const key = e.target.dataset.filter;
+  if (key) {
+    filters[key] = e.target.value;
+    filters.jobs = filters.epochs = filters.trades = 1;
+    render();
+  }
+});
+$("content").addEventListener("input", async (e) => {
+  if (!e.target.matches("[data-query],[data-epoch]")) return;
+  const query = e.target.matches("[data-query]");
+  filters[query ? "q" : "epoch"] = e.target.value;
+  filters.jobs = filters.epochs = 1;
+  const cursor = e.target.selectionStart;
+  await render();
+  const next = document.querySelector(query ? "[data-query]" : "[data-epoch]");
+  if (next) {
+    next.focus({ preventScroll: true });
+    if (query) next.setSelectionRange(cursor, cursor);
+  }
+});
+refresh(true);
+setInterval(() => refresh(), 15000);

@@ -180,7 +180,8 @@ def work_once(store: Store, settings: WorkerSettings, *, native: bool = True, an
         elif settings.continuation is not None:
             result = reconcile_local_claim(store, settings)
         if result is not None:
-            response["native"] = {key: result[key] for key in ("job_id", "state", "result_sha256", "receipt_pending")
+            response["native"] = {key: result[key] for key in
+                                   ("job_id", "state", "result_sha256", "receipt_pending", "execution")
                                   if key in result}
     if analysis and settings.analysis is not None:
         job_id = store.next_queued(settings.profile, analysis=True)

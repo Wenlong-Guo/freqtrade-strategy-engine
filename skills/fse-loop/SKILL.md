@@ -27,4 +27,13 @@ The single-iteration flow still uses `fse prepare`, `fse run` or `fse submit`, `
 
 ## Handoff
 
+If receipt collection is blocked, compare the original worker, job ID, frozen
+input hash, remote execution identity, exit proof and byte manifest. Preserve all
+original artifacts. Repair the transport or storage problem first. Once the
+original receipt is available, atomically create `.fse-receipt-ready.json` in the
+same job workspace with exactly `schema_version` 1, `job_id` and `input_sha256`
+from the verified request. The worker retries collection under the original
+claim. Check the recovered archive and the execution history before resuming
+research. User pauses and budget stops still apply.
+
 Report the task, candidate version, job identities, verified receipts, phase, latest decision and remaining budget. Use `$fse-release` when the project requests release evidence.

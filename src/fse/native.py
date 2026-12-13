@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,16 +56,33 @@ class NativeOutcome:
     files: dict[str, bytes]
 
 
-def _read_artifact(path: Path, remaining: int) -> bytes:
+def _read_artifact(path: Path, remaining: int, *, expected_sha256: str | None = None) -> bytes:
+    """Verify the opened object and each bounded read against its frozen identity."""
     limit = min(remaining, MAX_ARTIFACT_BYTES)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or path.resolve(strict=True) != path.absolute():
+        raise ValidationError("Native evidence must be a regular file without redirection.")
+    if before.st_size > limit:
+        raise ValidationError("The native evidence exceeds the input or result bundle capacity.")
+    hashed = hashlib.sha256()
     with path.open("rb") as source:
-        size = os.fstat(source.fileno()).st_size
-        if size > limit:
-            raise ValidationError("The native evidence exceeds the input or result bundle capacity.")
-        raw = source.read(size + 1)
-        if len(raw) != size:
+        handle = os.fstat(source.fileno())
+        if not os.path.samestat(before, handle):
+            raise ValidationError("Native evidence changed before it was opened.")
+        buffer = BytesIO()
+        while buffer.tell() < before.st_size:
+            chunk = source.read(min(1024 * 1024, before.st_size - buffer.tell()))
+            if not chunk:
+                raise ValidationError("Native evidence ended before its declared size.")
+            hashed.update(chunk)
+            buffer.write(chunk)
+        after = path.lstat()
+        if (source.read(1) or not os.path.samestat(before, after)
+                or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
             raise ValidationError("Native evidence changed while it was being read.")
-    return raw
+    if expected_sha256 is not None and hashed.hexdigest() != expected_sha256:
+        raise ValidationError("Native artifact bytes changed during receipt collection.")
+    return buffer.getvalue()
 
 
 def _safe_path(value: Any, label: str) -> PurePosixPath:
@@ -755,10 +773,8 @@ def collect_backtest(work: Path, job_id: str, input_sha256: str) -> NativeOutcom
     remaining = MAX_BUNDLE_BYTES - len(raw_terminal)
     for name, sha in expected.items():
         path = out / name
-        raw = _read_artifact(path, remaining)
+        raw = _read_artifact(path, remaining, expected_sha256=sha)
         remaining -= len(raw)
-        if hashlib.sha256(raw).hexdigest() != sha:
-            raise ValidationError("Native artifact bytes changed during receipt collection.")
         files[f"result/{name}"] = raw
     metadata = {key: terminal.get(key) for key in (
         "exit_code", "native_exit_code", "error", "freqtrade_version", "started_at", "ended_at",
