@@ -268,6 +268,13 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
                 **metrics,
             }
             overview_jobs.append({key: val for key, val in summary.items() if val is not None})
+        project_root = getattr(getattr(store, "project", None), "root", None)
+        if isinstance(project_root, Path):
+            from .discovery import status
+
+            discovery = status(project_root, task_name)
+            if discovery:
+                task_summary["policy"] = {"discovery": discovery}
         tasks.append(task_summary)
 
     job_tasks = {job["job_id"]: job["task"] for job in overview_jobs}

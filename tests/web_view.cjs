@@ -83,3 +83,14 @@ test("incomplete evidence cannot imply acceptance, a switch, or a clean history"
     direction_changes: null, reset_history: false, acceptance: {passed: true}}}});
   assert.doesNotMatch(html, /已换方向|无重置|运行验收<\/dt><dd>通过/);
 });
+test("discovery handles legacy, escaped event text, targets and partial acceptance", () => {
+  const run = (report) => view("discoveryView(report)", {row, report});
+  assert.match(run({}), /尚未发布/);
+  const html = run({discovery: {schema_version: 1, state: "discovering", counts: {ready: 2},
+    targets: {ready: 3}, events: [null, {kind: "<tag>", detail: "<script>"}],
+    sources: [{title: "<title>", url: "javascript:evil()"}], acceptance: {passed: true}}});
+  assert.match(html, /正在联网探索/);
+  assert.match(html, /2 \/ 3/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>|javascript:|综合验收<\/dt><dd>通过/);
+});

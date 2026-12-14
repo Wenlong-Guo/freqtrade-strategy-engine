@@ -41,7 +41,9 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 tools = (await client.list_tools()).tools
                 self.assertEqual({item.name for item in tools},
                                  {"health", "task_list", "task_get", "job_get", "events", "job_result", "archive_list",
-                                  "loop_get"})
+                                  "loop_get", "discovery_status"})
+                result = await client.call_tool("discovery_status", {"task": "experiment"})
+                self.assertFalse(result.isError)
                 self.assertTrue(all(item.annotations.readOnlyHint for item in tools))
                 self.assertTrue((await client.call_tool("health")).structuredContent["ready"])
                 self.assertEqual((await client.call_tool("task_list")).structuredContent["tasks"][0]["iterations"], 1)

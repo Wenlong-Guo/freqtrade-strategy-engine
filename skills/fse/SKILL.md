@@ -54,3 +54,7 @@ Use `health`, `task_list`, `task_get`, `job_get`, and `events` for MCP status an
 ## Phase handoff
 
 At each phase boundary, state the FSE task identity when available, the baseline and candidate identities, the artifacts and evidence actually produced, the current conclusion and open gaps, and the recommended next skill. Separate completed work from proposed or unrun work. Keep the handoff factual and do not embed a canned prompt.
+
+### Optional Discovery Interface
+
+Use `fse discovery --task TASK` for read-only discovery inspection. The corresponding MCP operation is `discovery_status(task)`. Producers publish through `fse.discovery.publish(root, task, value)`, updating `.fse/discovery/<task>.json` atomically. Discovery remains outside frozen inputs and must not change task execution semantics. Automatic status management and human-triggered inspection do not consume scheduled discovery batch quotas. Actual search queries and model calls must still be accounted for. Treat discovery as advisory research metadata. Preserve backward compatibility when records or individual fields are missing. Reject unsafe task paths, protect sensitive information, bound displayed content, and never follow externally supplied URLs automatically.

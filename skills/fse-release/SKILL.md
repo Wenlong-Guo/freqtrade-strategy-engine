@@ -24,3 +24,7 @@ Use this skill to assess a specific candidate against an explicit release target
 ## Handoff
 
 Summarize the candidate identity, target, criteria, check outcomes, evidence and decision. Use `$fse-loop` for a new hypothesis or `$fse-search` for parameter research.
+
+### Discovery Acceptance and Release Boundaries
+
+The optional acceptance object contains Boolean online, novel_search, reserves, and passed. Record passed only when the required supporting evidence has been verified. Discovery readiness does not independently authorize candidate promotion, release, deployment, or execution. Preserve existing release checks and frozen research identities. Verify that historical results and previously inspected evidence are not counted again as novel discoveries. Respect configured budgets and unresolved evidence gaps. Missing discovery fields must not break legacy release workflows. Published status must contain bounded, sanitized public information. Release artifacts must not expose credentials, private paths, or proprietary research rules. Discovery publishing remains independent of release versioning.

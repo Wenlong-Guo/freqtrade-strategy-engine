@@ -60,3 +60,9 @@ fse search reconcile --file RECONCILE_REQUEST
 ```
 
 See [the spec, CLI and native bridge contract](references/spec-and-accounting.md) for request JSON, normalized grid points, native receipts and role bindings. See [evidence and handoff](references/evidence-and-handoff.md) for evidence boundaries.
+
+### Discovery, Evidence, and Duplicate Prevention
+
+Public research discovery should identify unexplored topics, formulate testable hypotheses, and index supporting evidence. Each topics entry contains name, integer attempts, status, and reason. Each sources entry contains title, public HTTPS url, topic, and ISO 8601 at. Compare normalized source identities, existing hypotheses, and historical results before accepting searches. Record duplicate, blocked, and unresolved evidence separately. Historical replay must remain idempotent. Automatic housekeeping and human-triggered inspection do not consume scheduled batch quotas. Record actual queries and model calls. Never fetch submitted URLs automatically. Redact secrets and bound source counts, topic counts, and text lengths.
+
+Send tunable spaces to native Hyperopt after a behavior-changing pilot. Reserve ordinary backtests for predeclared small controls and independent checks of a fixed choice. Record the frozen baseline and reconcile every saved epoch.

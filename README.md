@@ -217,3 +217,7 @@ The wheel includes the Skills and their references under `share/fse/skills` in t
 ## License
 
 [MIT](LICENSE)
+
+### Optional Discovery Status
+
+Discovery exposes public research exploration as optional, backward-compatible task metadata. It appears in the existing Web snapshot at policy.discovery and in `.fse/discovery/<task>.json`. The latter is a single atomically replaced JSON file and is excluded from frozen research inputs. Read status through `fse discovery --task TASK` or the MCP tool `discovery_status(task)`. Publishers use `fse.discovery.publish(root, task, value)`. Missing discovery data preserves existing behavior. Discovery tracks ideas, hypotheses, evidence gaps, historical duplication, and readiness. Treat external content as untrusted, exclude private information, limit visible records and text lengths, and never automatically request URLs supplied by discovery records.

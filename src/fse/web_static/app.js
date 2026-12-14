@@ -12,6 +12,7 @@ const views = {
   compare: ["收益对比", "M3 3v18h18M7 15l5-7 4 3 5-6M7 18l5-3 4 1 5-5"],
   efficiency: ["搜索效率", "M4 18a10 10 0 1 1 16 0H4Zm8-4 5-6M7 10l1 1M11 6v1"],
   research: ["研究记录", "M4 4h13l3 3v13H4zM8 9h7M8 13h8M8 17h5"],
+  discovery: ["自主研究", "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14M15 15l6 6M7 10h6M10 7v6"],
   promotion: ["队列与晋级", "M4 5h16M4 12h10M4 19h7M15 17l2 2 5-7"],
   oversight: ["稳定性与用量", "M2 12h5l3-8 4 16 3-8h5"],
   alerts: ["异常中心", "M12 3 2 20h20L12 3zm0 6v4m0 3v.5"],
@@ -479,6 +480,44 @@ function oversight(report) {
           v.delivered === true ? "已送达" : v.delivered === false ? "未核验" : num(v.delivered),
           v.accepted === true ? "已受理" : v.accepted === false ? "未受理" : "—"]), [2]));
 }
+function discoveryView(report) {
+  const d = report?.discovery;
+  const heading = head("自主研究", "联网资料用于形成假设。研究结论以已核验的作业和裁决为准。");
+  if (!d || d.schema_version !== 1 || (d.task && d.task !== task))
+    return heading + empty("当前任务尚未发布自主研究记录");
+  const rows = (xs) => Array.isArray(xs) ? xs.filter(x => x && typeof x === "object").slice(-64) : [];
+  const states = { computing: "正在计算", researching: "正在研究", discovering: "正在联网探索",
+    supplementing: "正在补证", ready: "后备就绪", waiting_evidence: "等待证据",
+    blocked: "资源或授权受限", failed: "系统故障", paused: "已暂停" };
+  const c = d.counts || {}, t = d.targets || {}, h = d.history || {}, a = d.acceptance || {}, u = d.usage || {};
+  const gate = (val) => val === true ? "通过" : val === false ? "待验收" : "未核实";
+  const count = (key) => ratioText(c[key], t[key]);
+  const matches = Array.isArray(h.matches) ? h.matches.slice(-8).map(x => txt(x)).join("<br>") : "";
+  const ratio = u.queries > 0 && has(u.accepted_searches) ? pct(100 * u.accepted_searches / u.queries) : "—";
+  const status = Object.hasOwn(states, d.state) ? states[d.state] : "状态待核对";
+  const verified = a.online === true && a.novel_search === true && a.reserves === true;
+  return heading + block(status, info({ 当前说明: txt(d.reason), 更新: date(d.updated_at),
+    下次检查: date(d.next_check_at) }), '<a href="#oversight">核对自动接续凭证</a>') +
+    totals([["研究线索", count("ideas")], ["待验证假设", count("hypotheses")], ["可执行后备", count("ready")],
+      ["已索引", num(h.indexed)], ["重复拦截", num(h.blocked)], ["证据缺口", num(h.unresolved)]]) +
+    block("研究领域", table(["主题", "探索批次", "状态", "依据与待办"],
+      rows(d.topics).map(r => [txt(r.name), num(r.attempts), txt(r.status), txt(r.reason)]), [0, 3])) +
+    (matches ? block("相似历史记录", matches) : "") +
+    block("研究事件与后继作业", table(["时间", "事件", "状态", "说明"],
+      rows(d.events).reverse().map(r => [date(r.at), txt(r.kind), txt(r.status), txt(r.detail)]), [1, 3])) +
+    block("联网资料", table(["时间", "主题", "标题", "公开来源"],
+      rows(d.sources).map(r => [date(r.at), txt(r.topic), txt(r.title),
+        typeof r.url === "string" && /^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\/[^?#\s]*$/i.test(r.url) ? txt(r.url) : "—"]), [2, 3])) +
+    block("研究用量", info({ 近24小时批次: ratioText(u.batches_24h, u.max_batches_24h), 联网查询: num(u.queries),
+      模型调用: num(u.model_calls), 输入: num(u.input_tokens), 其中缓存: num(u.cached_input_tokens),
+      输出: num(u.output_tokens), 研究耗时: duration(u.elapsed_seconds), 正式搜索: num(u.hyperopt_jobs),
+      联网形成的搜索: num(u.accepted_searches), 每次查询形成搜索的比例: ratio })) +
+    block("专项验收", info({ 联网探索: gate(a.online), 新机制正式搜索: gate(a.novel_search),
+      后备就绪: gate(a.reserves), 有效接续: num(a.handoffs), 落选换方向: num(a.changes),
+      连续健康: duration(a.seconds), 综合验收: gate(verified && a.passed === true) }),
+      '<a href="#promotion">查看裁决</a>');
+}
+
 function policyReport(report, rows, full = false) {
   const find = (n) => rows.find((r) => r.iteration === n);
   const ref = (n) => find(n) ? link(find(n)) : num(n);
@@ -1097,6 +1136,7 @@ async function render() {
           .join("");
     else if (view === "efficiency") output = efficiency(rows);
     else if (view === "oversight") output = oversight(taskPolicy(t));
+    else if (view === "discovery") output = discoveryView(taskPolicy(t));
     else if (view === "promotion") output = head("队列与晋级", "同窗同费训练复核。父版用于归因。") + policyReport(taskPolicy(t), rows, true);
     else if (view === "research") output = records(rows);
     else if (view === "alerts")

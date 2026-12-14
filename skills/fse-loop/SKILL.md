@@ -44,3 +44,9 @@ claim. Check the recovered archive and the execution history before resuming
 research. User pauses and budget stops still apply.
 
 Report the task, candidate version, job identities, verified receipts, phase, latest decision and remaining budget. Use `$fse-release` when the project requests release evidence.
+
+### Discovery Lifecycle and Budget Accounting
+
+Discovery can accompany computing, researching, discovering, supplementing, ready, waiting_evidence, blocked, failed, or paused tasks without changing frozen execution inputs. The optional usage object contains integer batches_24h, max_batches_24h, queries, model_calls, and accepted_searches. Enforce configured research budgets before scheduling new searches. Automatic lifecycle management and manual status inspection do not count as scheduled research batches. Actual searches and model invocations remain measurable. Deduplicate replayed events before updating counters. Each events record contains id, kind, ISO 8601 at, status, and detail. Respect existing pause and execution boundaries. Discovery status alone never authorizes new computation.
+
+The host persists event receipts independently. Send a timezone-aware `updated_at` and stable event IDs. Duplicate delivery is idempotent. A stale revision or conflicting replay must fail. The viewer retains the latest 64 events.

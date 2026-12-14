@@ -52,6 +52,13 @@ def serve(store: ResearchStore) -> None:
     if isinstance(store, Store) and store.project.backend in BACKENDS and "archive" in store.health()["capabilities"]:
         durable = store
 
+        @server.tool(annotations=read_only)
+        def discovery_status(task: str) -> dict[str, Any]:
+            """Read optional queue, source and discovery acceptance summaries without scheduling work."""
+            from .discovery import status
+
+            return status(durable.project.root, task)
+
         if "loop" in durable.health()["capabilities"]:
             @server.tool(annotations=read_only)
             def loop_get(task: str) -> dict[str, Any]:

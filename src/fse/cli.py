@@ -49,6 +49,8 @@ def _parser() -> argparse.ArgumentParser:
     doctor.add_argument("--verify-skills", action="store_true", help="require the distributed and project skill sets")
     prepare = commands.add_parser("prepare", help="freeze and register a task iteration")
     prepare.add_argument("--file", required=True, help="task JSON file or - for stdin")
+    discovery = commands.add_parser("discovery", help="read optional research discovery and queue status")
+    discovery.add_argument("--task", required=True, help="project task identifier")
     status = commands.add_parser("status", help="list tasks or inspect a task, job, or event page")
     target = status.add_mutually_exclusive_group()
     target.add_argument("--task", help="task identifier")
@@ -212,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
                 result["jobs"] = len(overview.get("jobs", [])) if isinstance(overview.get("jobs", []), list) else 0
                 if snapshot_id is not None:
                     result["snapshot_id"] = snapshot_id
+        elif args.command == "discovery":
+            from .discovery import status as discovery_status
+
+            result = discovery_status(root, args.task)
         elif args.command == "search":
             result = _search(root, args)
         elif args.command == "loop" and args.action == "preflight":

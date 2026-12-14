@@ -44,3 +44,7 @@ Use the task format documented by the installed FSE version. Verify the returned
 ## Handoff
 
 Report the task and job identity, baseline, acceptance gates, and unresolved decisions. Use `$fse-loop` for iteration or `$fse-search` for parameter comparison.
+
+### Optional Discovery Initialization
+
+Discovery initialization is optional. Existing projects and tasks must work without .fse/discovery/ or policy.discovery. When enabled, publish schema version 1 through `fse.discovery.publish(root, task, value)` using one atomic replacement of `.fse/discovery/<task>.json`. Initialize available counters to zero, provide ISO 8601 timestamps, and use null when no next check is scheduled. Fields may be omitted when unavailable. Validate task identifiers against path traversal and reject unsafe destinations. Keep discovery outside frozen configuration, hashes, and reproducibility inputs. Avoid private project names, credentials, and proprietary rules. Read-only inspection uses `fse discovery --task TASK`. Initialization must not initiate research.
