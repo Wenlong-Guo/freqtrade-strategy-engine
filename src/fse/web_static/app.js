@@ -419,6 +419,7 @@ function continuity(s = {}) {
   ];
 }
 const checks = {
+  current_audit: "本轮证据核验",
   continuous_48h: "连续服务健康", automatic_rejection_handoff: "落选自动换方向",
   healthy_sample: "健康采样", native_duplicate_audit: "原生作业去重审计",
   unexplained_idle: "无解释空转审计", agent_polling: "计算期间 AI 轮询审计",
@@ -426,6 +427,34 @@ const checks = {
   full_search: "正式搜索闭环", verified_large_search: "大空间搜索核验",
   archive_complete: "归档恢复", unique_jobs: "作业唯一", unique_requests: "请求唯一", balanced_debits: "额度对账",
 };
+function observationDetails(s) {
+  const w = s.health_window, acceptance = s.acceptance;
+  if (!w || typeof w !== "object") return "";
+  const missing = Array.isArray(acceptance?.missing) ? acceptance.missing : [];
+  const resets = Array.isArray(s.reset_history) ? s.reset_history : [];
+  return block("计时依据", info({
+    计时方式: txt(w.clock), 已核验起点: date(w.verified_from ?? w.since), 核验至: date(acceptance?.through),
+    修复生效: date(w.fix_since), 修复后观测: duration(w.fix_seconds),
+    心跳距采样: duration(s.heartbeat_age), 采样间隔: duration(s.sample_interval),
+    待核验项: missing.map((k) => esc(checks[k] || k)).join("、") || "—",
+  })) + block("计时重置记录", resets.length
+    ? table(["重置时间", "原起点", "此前连续时长", "原因"], resets.slice(-20).reverse().map((r) =>
+      [date(r.at), date(r.previous_since), duration(r.previous_seconds), txt(r.reason)]), [3])
+    : empty("当前快照未记录重置事件"));
+}
+function handoffDetails(s) {
+  if (!Array.isArray(s.handoff_evidence)) return "";
+  const changes = new Set((Array.isArray(s.direction_changes) ? s.direction_changes : []).map((v) => v.step));
+  const job = (n) => {
+    if (!Number.isInteger(n)) return "—";
+    const found = data.jobs.find((j) => j.task === task && j.iteration === n);
+    return found ? link(found) : "#" + num(n);
+  };
+  return block("有效接续凭证", table(["步骤", "原作业", "后续作业", "裁决", "落选后换方向", "请求摘要"],
+    s.handoff_evidence.slice(-20).reverse().map((r) =>
+      [num(r.step), job(r.source_iteration), job(r.successor_iteration), txt(r.verdict),
+        r.switched === true && changes.has(r.step) ? "已换方向" : "—", txt(r.request?.slice?.(0, 12))]), [3]));
+}
 function oversight(report) {
   const s = report.stability || {}, u = report.usage;
   return head("稳定性与 AI 用量", esc(report.baseline) + " · " + esc(report.policy_version)) +
@@ -437,15 +466,18 @@ function oversight(report) {
     }) + (s.issues?.length ? warn(s.issues) : "") +
       table(["检查项", "结果"], Object.entries(s.checks || {}).map(([key, ok]) =>
         [esc(checks[key] || key), ok === true ? tag("completed") : "待核验"]))) +
+    observationDetails(s) + handoffDetails(s) +
     block("当前会话", u ? info({
       会话: txt(u.session), 模型: txt(u.model), 调用次数: num(u.calls), 有效决策: num(u.effective_decisions),
       "输入 Token（含缓存）": num(u.input_tokens), 缓存输入: num(u.cached_input_tokens),
       "输出 Token": num(u.output_tokens), 有效上下文: num(u.effective_context),
       压缩阈值: num(u.configured_compaction), 已观测压缩: num(u.compactions),
     }) : empty("会话用量未知")) +
-    block("研究接续记录", table(["步骤", "动作", "裁决", "后续受理"],
+    block("研究接续记录", table(["步骤", "动作", "裁决", "会话送达", "后续受理"],
       (Array.isArray(s.decisions) ? s.decisions : []).slice(-20).reverse().map((v) =>
-        [num(v.step), txt(v.action), txt(v.verdict), num(v.delivered)])));
+        [num(v.step), txt(v.action), txt(v.verdict),
+          v.delivered === true ? "已送达" : v.delivered === false ? "未核验" : num(v.delivered),
+          v.accepted === true ? "已受理" : v.accepted === false ? "未受理" : "—"]), [2]));
 }
 function policyReport(report, rows, full = false) {
   const find = (n) => rows.find((r) => r.iteration === n);

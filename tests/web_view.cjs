@@ -64,3 +64,22 @@ test("comparison only pairs project-referenced controls of the verified window a
   for (const diff of [{fee:"B"},{validated:false},{task:"other"},{metrics_basis:null}])
     assert.equal(view("reviewComparison(report, group)", {row,report,group:[a,{...b,...diff},parent]}), "");
 });
+test("health, reset reasons and accepted native successors have distinct evidence", () => {
+  const s = {health_window: {since: 100, fix_since: 5400, fix_seconds: 3660, clock: "CLOCK_BOOTTIME"},
+    heartbeat_age: 11.8, sample_interval: 55, reset_history: [{at: 100, previous_seconds: 63, reason: "<fault>"}],
+    acceptance: {through: 9000, missing: ["three_decisions"], passed: false},
+    handoff_evidence: [{step: 12, source_iteration: 7, successor_iteration: 9, verdict: "<untrusted>", switched: true}],
+    direction_changes: [{step: 12, source_iteration: 7, successor_iteration: 9, switched: true}],
+    decisions: [{step: 12, action: "next", delivered: true, accepted: false}], checks: {current_audit: true}};
+  const html = view("oversight(report)", {row, report: {stability: s}});
+  for (const label of ["修复后观测", "1 小时 1 分", "计时重置记录", "&lt;fault&gt;", "核验至",
+    "本轮证据核验", "有效接续凭证", "#7", "#9", "已换方向", "已送达", "未受理", "&lt;untrusted&gt;"]) {
+    assert.ok(html.includes(label), label);
+  }
+  assert.doesNotMatch(html, /<fault>|<untrusted>|运行验收<\/dt><dd>通过/);
+});
+test("incomplete evidence cannot imply acceptance, a switch, or a clean history", () => {
+  const html = view("oversight(report)", {row, report: {stability: {handoff_evidence: {},
+    direction_changes: null, reset_history: false, acceptance: {passed: true}}}});
+  assert.doesNotMatch(html, /已换方向|无重置|运行验收<\/dt><dd>通过/);
+});
