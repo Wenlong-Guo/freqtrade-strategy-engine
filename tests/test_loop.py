@@ -73,7 +73,7 @@ class LoopAcceptanceTests(unittest.TestCase):
             return [program, "-c", bootstrap, str(path)]
         return [program, str(path)]
 
-    def configure_worker(self, *, profile="loop-test", analysis=None):
+    def configure_worker(self, *, profile="loop-test", analysis=None, timeout_seconds=10):
         policy = {
             "use_analysis": analysis is not None,
             "control_min_trades": 20,
@@ -98,7 +98,7 @@ class LoopAcceptanceTests(unittest.TestCase):
             "native_runner": self.callback("native_executor.py"),
             "continuation": {
                 "argv": [*self.callback("continuation.py", project_relative=True), str(policy_path.relative_to(self.project))],
-                "timeout_seconds": 10,
+                "timeout_seconds": timeout_seconds,
                 "require_analysis": analysis is not None,
             },
         }
@@ -262,6 +262,7 @@ class LoopAcceptanceTests(unittest.TestCase):
         self.run_worker("--continuation-only")
         paused = self.command("loop", "status", "--task", TASK)
         self.assertEqual(paused["pause_origin"], "fault")
+        self.assertEqual(paused["fault_code"], "command_failed")
         self.assertEqual([job["state"] for job in paused["jobs"]], ["completed"])
         script.write_bytes(original)
         args = ("loop", "reconcile", "--task", TASK, "--expected-revision", str(paused["revision"]),
@@ -276,6 +277,146 @@ class LoopAcceptanceTests(unittest.TestCase):
         self.assertEqual(saved["phase"], "decision_saved")
         self.assertEqual(saved["decision"]["request_sha256"], paused["fault_request_sha256"])
         self.assertEqual(saved["spent"], paused["spent"])
+
+    def test_deferred_continuation_waits_for_verified_reconcile(self):
+        self.command("loop", "start", "--file", str(self.start_input()))
+        script = self.source / "continuation.py"
+        calls = self.source / "continuation-calls.txt"
+        script.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "request = json.load(sys.stdin)\n"
+            f"calls = Path({str(calls)!r})\n"
+            "count = int(calls.read_text() if calls.exists() else '0') + 1\n"
+            "calls.write_text(str(count))\n"
+            "if count == 1:\n"
+            "    response = {'schema_version': 1, 'request_sha256': request['request_sha256'], "
+            "'action': 'defer', 'verdict': 'awaiting_response', 'reason': 'Synthetic response is pending'}\n"
+            "else:\n"
+            "    response = {'schema_version': 1, 'request_sha256': request['request_sha256'], "
+            "'action': 'complete', 'verdict': 'accepted', 'reason': 'Synthetic response received'}\n"
+            "print(json.dumps(response, separators=(',', ':')))\n",
+            encoding="utf-8",
+        )
+
+        self.run_worker("--continuation-only")
+        deferred = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(deferred["phase"], "awaiting_response")
+        self.assertEqual(deferred["state"], "active")
+        request_sha = deferred["awaiting_request_sha256"]
+        self.assertTrue(request_sha)
+        self.assertEqual(calls.read_text(), "1")
+        initial_history = self.command("loop", "history", "--task", TASK)["decisions"]
+        self.assertEqual(initial_history, [])
+        unchanged = {key: deferred[key] for key in ("step", "jobs", "spent")}
+
+        self.run_worker("--continuation-only")
+        ticked = self.command("loop", "status", "--task", TASK)
+        self.assertEqual({key: ticked[key] for key in unchanged}, unchanged)
+        self.assertEqual(ticked["awaiting_request_sha256"], request_sha)
+        self.assertEqual(calls.read_text(), "1")
+        self.assertEqual(self.command("loop", "history", "--task", TASK)["decisions"], initial_history)
+
+        stale_revision = str(max(0, deferred["revision"] - 1))
+        stale = self.command(
+            "loop", "reconcile", "--task", TASK, "--expected-revision", stale_revision,
+            "--expected-request-sha256", request_sha, check=False,
+        )
+        self.assertNotEqual(stale["returncode"], 0)
+        wrong_sha = self.command(
+            "loop", "reconcile", "--task", TASK, "--expected-revision", str(deferred["revision"]),
+            "--expected-request-sha256", "0" * 64, check=False,
+        )
+        self.assertNotEqual(wrong_sha["returncode"], 0)
+        paused = self.command("loop", "pause", "--task", TASK, "--reason", "Synthetic operator pause")
+        blocked = self.command(
+            "loop", "reconcile", "--task", TASK, "--expected-revision", str(paused["revision"]),
+            "--expected-request-sha256", request_sha, check=False,
+        )
+        self.assertNotEqual(blocked["returncode"], 0)
+        self.assertEqual(self.command("loop", "status", "--task", TASK)["state"], "paused")
+
+        resumed = self.command("loop", "resume", "--task", TASK)
+        self.assertEqual(resumed["phase"], "awaiting_response")
+        self.assertEqual(resumed["awaiting_request_sha256"], request_sha)
+        active = self.command(
+            "loop", "reconcile", "--task", TASK, "--expected-revision", str(resumed["revision"]),
+            "--expected-request-sha256", request_sha,
+        )
+        self.assertEqual(active["state"], "active")
+        self.assertEqual(active["phase"], "awaiting_decision")
+        self.assertIsNone(active["awaiting_request_sha256"])
+        replay = self.command(
+            "loop", "reconcile", "--task", TASK, "--expected-revision", str(active["revision"]),
+            "--expected-request-sha256", request_sha, check=False,
+        )
+        self.assertNotEqual(replay["returncode"], 0)
+        self.run_worker("--continuation-only")
+        consumed = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(consumed["state"], "completed")
+        self.assertEqual(calls.read_text(), "2")
+        history = self.command("loop", "history", "--task", TASK)["decisions"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["decision"]["request_sha256"], request_sha)
+
+    def test_timed_out_callback_has_fault_code_and_reconciles_only_with_original_request(self):
+        self.configure_worker(timeout_seconds=2)
+        self.command("loop", "start", "--file", str(self.start_input()))
+        for _ in range(2):
+            self.run_worker("--continuation-only")
+        self.run_worker("--native-only")
+        script = self.source / "continuation.py"
+        original = script.read_bytes()
+        script.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+        self.run_worker("--continuation-only")
+        paused = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(paused["state"], "paused")
+        self.assertEqual(paused["pause_origin"], "fault")
+        self.assertEqual(paused["fault_code"], "timed_out")
+        script.write_bytes(original)
+        reconciled = self.command(
+            "loop", "reconcile", "--task", TASK, "--expected-revision", str(paused["revision"]),
+            "--expected-request-sha256", paused["fault_request_sha256"],
+        )
+        self.assertEqual(reconciled["state"], "active")
+        self.assertEqual(reconciled["phase"], "awaiting_decision")
+        self.run_worker("--continuation-only")
+        saved = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(saved["phase"], "decision_saved")
+        self.assertEqual(saved["decision"]["request_sha256"], paused["fault_request_sha256"])
+
+    def assert_invalid_defer_rejected(self, response_fields):
+        self.command("loop", "start", "--file", str(self.start_input()))
+        script = self.source / "continuation.py"
+        script.write_text(
+            "import json, sys\n"
+            "request = json.load(sys.stdin)\n"
+            "response = {'schema_version': 1, 'request_sha256': request['request_sha256'], "
+            "'action': 'defer', 'verdict': 'awaiting_response', "
+            "'reason': 'Synthetic invalid defer response'}\n"
+            f"response.update({response_fields!r})\n"
+            "print(json.dumps(response, separators=(',', ':')))\n",
+            encoding="utf-8",
+        )
+        self.run_worker("--continuation-only")
+        fault = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(fault["state"], "paused")
+        self.assertEqual(fault["pause_origin"], "fault")
+        self.assertEqual(fault["fault_code"], "invalid_response")
+        self.assertNotEqual(fault.get("phase"), "awaiting_response")
+        self.run_worker("--continuation-only")
+        ticked = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(ticked["state"], "paused")
+        self.assertEqual(ticked["revision"], fault["revision"])
+        self.assertEqual(self.command("loop", "history", "--task", TASK)["decisions"], [])
+
+    def test_defer_rejects_wrong_request_identity(self):
+        self.assert_invalid_defer_rejected(
+            {"request_sha256": "0" * 64, "verdict": "awaiting_response"}
+        )
+
+    def test_defer_rejects_wrong_verdict(self):
+        self.assert_invalid_defer_rejected({"verdict": "rejected"})
 
     def test_requested_work_beyond_budget_exhausts_without_submission(self):
         input_path = self.start_input(jobs=0)

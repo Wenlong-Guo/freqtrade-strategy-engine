@@ -73,6 +73,7 @@ Return `schema_version` 1, the exact `request_sha256`, a project `verdict`, an `
 | `next` | `candidate`, `hypothesis`, `jobs` | Archive the current decision and advance to a new version and hypothesis |
 | `complete` | | Record project acceptance and close the loop |
 | `pause` | | Save the reason and wait for an operator to resume |
+| `defer` | | Require verdict `awaiting_response` and wait for the host to verify a delayed reply |
 
 Each `jobs` entry contains a native `execution` object and `inputs` list in the same format as `fse prepare`. It may include `parameters` for a fixed-parameter control with its matching Freqtrade sidecar. References may include the `search` binding used by `$fse-search`. FSE assigns the next ordered iteration, verifies the files and saves each prepared job and its input bytes together with the decision. A later worker pass admits the whole wave and debits its budget in one transaction. Two workers reading the same phase can commit it once. Each native job uses the normal queue and receipt recovery.
 
@@ -90,8 +91,12 @@ For `budget_exhausted`, pass `--resume` only when the approved increase covers t
 
 ## Conditional recovery
 
+Persist a dispatch intent keyed by the original request hash before contacting an asynchronous handler. If the outcome is unknown, reconcile that intent with the original transport. Return `defer` only for verified external evidence or completed native results. The worker releases its claim, keeps the request active in phase `awaiting_response`, and skips the callback until reconciliation. This records no verdict, advances no step and spends no budget. An operator pause still takes precedence. An explicit resume from that pause restores the wait.
+
+After verifying one saved reply against the original identity, current authority and expiry, call `fse loop reconcile --task TASK --expected-revision REV --expected-request-sha256 SHA` with the same status snapshot's revision and `awaiting_request_sha256`. The project owns reply validation. FSE checks the worker recipe, current request, evidence and revision atomically at the state transition. The next callback must read the saved reply idempotently, including after a crash. Keep conflicting or absent replies pending. Upgrade all continuation workers before enabling deferral. Drain deferred requests with a compatible worker before downgrading. Older workers cannot honor an outstanding wait.
+
 For a verified recoverable planner pause, pass both `--expected-revision REV` and `--expected-request-sha256 SHA` to `fse loop resume --task TASK`. Resolve them from the same loop status and decision. A mismatch requires another read and authorization check. Never remove the conditions to retry an automated recovery. A user pause overrides an automatic recovery. A paused job may still have a receipt in flight.
 
-For a command failure with completed native jobs, first verify the late host response, the live grant, and its exact link to `fault_request_sha256`. Never use the previous decision's hash for this fault. The authorized host may then request `fse loop reconcile --task TASK --expected-revision REV --expected-request-sha256 SHA` once. The store reconstructs the original request from verified archives, without executing analysis, and restores the same callback. Preserve any returned wait decision. A missing response, changed evidence, other fault, or operator pause requires separate review.
+For a callback with `fault_code` equal to `command_failed` or `timed_out` and completed native jobs, first verify the late host response, the live grant, and its exact link to `fault_request_sha256`. Never use the previous decision's hash for this fault. The authorized host may then request the same reconcile operation once. The store reconstructs the original request from verified archives without executing analysis and restores the same callback. A missing response, changed evidence, other fault, or operator pause requires separate review.
 
 Status separates original budget remaining, granted budget remaining and authorized budget remaining. The decision request carries the effective capacity at its creation. Before admission, the store rechecks the actual capacity and expiration. Reservation is distinct from verified execution. Recover the original job and preserve its charge on interrupted or partial runs.

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 BUDGET = ("jobs", "hyperopt_epochs", "new_candidates")
 TERMINAL = {"completed", "failed"}
+RECONCILABLE_FAILURES = {"command_failed", "timed_out"}
 START_FIELDS = ("schema_version", "task", "version", "budget")
 EXTERNAL_FIELDS = ("external", "contract", "candidate", "hypothesis")
 
@@ -222,6 +223,18 @@ def _recipe(settings: WorkerSettings) -> str:
                                "runner_reconciles": settings.runner_reconciles}))
 
 
+def _fault_code(record: dict[str, Any]) -> str | None:
+    if record["state"] != "paused" or record.get("pause_origin") != "fault":
+        return None
+    if "fault_code" in record:
+        return record["fault_code"]
+    # Older stores persisted the diagnostic only. Do not infer a fault from arbitrary host text.
+    for code in RECONCILABLE_FAILURES:
+        if record.get("pause_reason") == f"Project continuation failed ({code}).":
+            return code
+    return "unknown"
+
+
 def loop_status(store: Store, task: str) -> dict[str, Any]:
     record = store.loop_get(task)
     if record is None:
@@ -241,6 +254,8 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
                                  if job.get("execution", {}).get("status") in {"retry_wait", "blocked"}), None)
             if failed_phase is not None:
                 phase = "blocked" if failed_phase["status"] == "blocked" else "waiting_recovery"
+        elif record.get("awaiting_request_sha256") is not None:
+            phase, next_action = "awaiting_response", "verify_response"
         elif record["claim"] and record["claim"]["expires"] > int(time.time()):
             phase, next_action = "deciding", "save_decision"
         else:
@@ -262,6 +277,8 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
                  "budget_exhausted": "verify_authorization"}.get(kind)
     return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
             "pause_origin": origin, "pause_kind": kind, "resume_condition": condition,
+            "fault_code": _fault_code(record),
+            "awaiting_request_sha256": record.get("awaiting_request_sha256"),
             "fault_request_sha256": (record.get("request") or {}).get("request_sha256") if origin == "fault" else None,
             "reserved_hyperopt_epochs": record["spent"]["hyperopt_epochs"] +
                 sum(item.get("spent", 0) for item in record.get("grants", [])),
@@ -292,7 +309,8 @@ def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: 
             _evidence_identity(store, record)
             if record["state"] == "active":
                 break
-            updates = {"state": "active", "pause_reason": None, "pause_origin": None, "claim": None}
+            updates = {"state": "active", "pause_reason": None, "pause_origin": None, "claim": None,
+                       "fault_code": None}
         else:
             why = _text(reason or "user_paused", "pause reason")
             if record["state"] == "paused" and record.get("pause_origin") == "operator" and record["pause_reason"] == why:
@@ -318,23 +336,29 @@ def _evidence_identity(store: Store, record: dict[str, Any]) -> None:
 
 def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
                     expected_revision: int, expected_request_sha256: str) -> dict[str, Any]:
-    """Recover a failed callback only when its complete frozen request still matches."""
+    """Reopen one waiting or failed callback after the host verifies its original reply."""
     record = store.loop_get(task)
     request = (record or {}).get("request")
     if (not record or type(expected_revision) is not int or record["revision"] != expected_revision
             or not isinstance(expected_request_sha256, str) or not DIGEST.fullmatch(expected_request_sha256)
-            or record["task"] != task or record["state"] != "paused" or record.get("pause_origin") != "fault"
-            or record["pause_reason"] != "Project continuation failed (command_failed)."
-            or record.get("pending") is not None or record.get("claim") is not None or not record["jobs"]
+            or record["task"] != task or record.get("pending") is not None or record.get("claim") is not None
             or not isinstance(request, dict) or request.get("request_sha256") != expected_request_sha256
             or settings.profile != record["profile"] or _recipe(settings) != record["recipe_sha256"]
-            or not request.get("evidence") or any(e.get("state") != "completed" for e in request["evidence"])):
+            or not request.get("evidence")):
+        raise ValidationError("No matching failed continuation checkpoint.")
+    waiting = (record["state"] == "active" and record.get("pause_origin") is None
+               and record.get("awaiting_request_sha256") == expected_request_sha256)
+    failed = (_fault_code(record) in RECONCILABLE_FAILURES
+              and record.get("awaiting_request_sha256") is None and bool(record["jobs"]))
+    if not (waiting or failed) or (record["jobs"] and any(
+            e.get("state") != "completed" for e in request["evidence"])):
         raise ValidationError("No matching failed continuation checkpoint.")
     if record["source"] is not None:
         verify_external(store.project.root, record["source"])
     if _request(store, record, settings, verify_only=True) != request:
         raise ValidationError("The original continuation evidence or authorization has changed.")
-    updated = {**record, "state": "active", "pause_reason": None, "pause_origin": None}
+    updated = {**record, "state": "active", "pause_reason": None, "pause_origin": None,
+               "fault_code": None, "awaiting_request_sha256": None}
     if store.loop_update(task, expected_revision, updated) is None:
         raise ValidationError("The saved checkpoint changed during recovery.")
     return loop_status(store, task)
@@ -381,8 +405,8 @@ def _request(store: Store, record: dict[str, Any], settings: WorkerSettings, *,
 def _decision(raw: bytes, request: dict[str, Any]) -> dict[str, Any]:
     response = parse_json(raw)
     action = response.get("action") if isinstance(response, dict) else None
-    if action not in ("controls", "next", "complete", "pause"):
-        raise ValidationError("The project handler must choose controls, next, complete or pause.")
+    if action not in ("controls", "next", "complete", "pause", "defer"):
+        raise ValidationError("The project handler must choose controls, next, complete, pause or defer.")
     exact_object(response, "schema_version", "request_sha256", "verdict", "action", "reason",
                  *(("jobs",) if action in ("controls", "next") else ()),
                  *(("candidate", "hypothesis") if action == "next" else ()))
@@ -391,11 +415,22 @@ def _decision(raw: bytes, request: dict[str, Any]) -> dict[str, Any]:
         raise ValidationError("The continuation decision belongs to a different request.")
     for key in ("reason", "verdict"):
         _text(response[key], key)
+    if action == "defer" and response["verdict"] != "awaiting_response":
+        raise ValidationError("A deferred callback requires the awaiting_response verdict.")
     return response
 
 
 def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any], response: dict[str, Any]) -> None:
     action = response["action"]
+    if action == "defer":
+        if not request["evidence"] or (record["jobs"] and any(
+                item.get("state") != "completed" for item in request["evidence"])):
+            raise ValidationError("Only verified, completed evidence can wait for a deferred response.")
+        # Release the lease without recording a decision or changing the immutable request.
+        store.loop_update(record["task"], record["revision"], {
+            **record, "claim": None, "awaiting_request_sha256": request["request_sha256"],
+        })
+        return
     decision = {key: response[key] for key in ("request_sha256", "verdict", "action", "reason")}
     decision["evidence"] = [
         {key: ref[key] for key in ("job_id", "input_sha256", "result_sha256", "result", "receipt") if key in ref}
@@ -473,6 +508,8 @@ def _admit(store: Store, record: dict[str, Any]) -> None:
 
 
 def _tick(store: Store, record: dict[str, Any], settings: WorkerSettings) -> None:
+    if record.get("awaiting_request_sha256") is not None:
+        return
     if _recipe(settings) != record["recipe_sha256"]:
         raise ValidationError("Restore the originally authorized continuation and worker settings.")
     if record["pending"] is not None:
@@ -494,13 +531,16 @@ def _tick(store: Store, record: dict[str, Any], settings: WorkerSettings) -> Non
     })
     if claimed is None:
         return
+    fault_code = "workspace_unavailable"
     try:
         with tempfile.TemporaryDirectory(prefix="fse-decision-") as directory:
             work = Path(directory)
             (work / "request.json").write_bytes(payload)
             raw, failure = _command(work, settings.continuation["argv"], deadline, cwd=store.project.root)
         if raw is None:
+            fault_code = failure or "command_unavailable"
             raise ValidationError(f"Project continuation failed ({failure}).")
+        fault_code = "invalid_response"
         _save_decision(store, claimed, request, _decision(raw, request))
     except KeyboardInterrupt:
         store.loop_update(claimed["task"], claimed["revision"], {**claimed, "claim": None})
@@ -508,7 +548,8 @@ def _tick(store: Store, record: dict[str, Any], settings: WorkerSettings) -> Non
     except (ValidationError, OSError) as exc:
         reason = str(exc) if isinstance(exc, ValidationError) else "Continuation workspace unavailable."
         store.loop_update(claimed["task"], claimed["revision"],
-                          {**claimed, "state": "paused", "pause_origin": "fault", "pause_reason": reason, "claim": None})
+                          {**claimed, "state": "paused", "pause_origin": "fault", "pause_reason": reason,
+                           "fault_code": fault_code, "claim": None})
 
 
 def advance_loops(store: Store, settings: WorkerSettings) -> list[dict[str, Any]]:
@@ -518,7 +559,8 @@ def advance_loops(store: Store, settings: WorkerSettings) -> list[dict[str, Any]
             _tick(store, record, settings)
         except ValidationError as exc:
             store.loop_update(record["task"], record["revision"],
-                              {**record, "state": "paused", "pause_origin": "fault", "pause_reason": str(exc), "claim": None})
+                              {**record, "state": "paused", "pause_origin": "fault", "pause_reason": str(exc),
+                               "fault_code": "verification_failed", "claim": None})
         status = loop_status(store, record["task"])
         if status["revision"] != record["revision"]:
             advanced.append(status)
@@ -546,6 +588,7 @@ def pause_native_error(store: Store, profile: str, job_id: str, error: Validatio
             if store.job(job_id)["state"] not in TERMINAL:
                 store.loop_update(record["task"], record["revision"], {
                     **record, "state": "paused", "pause_origin": "fault", "pause_reason": str(error), "claim": None,
+                    "fault_code": "native_error",
                 })
             return True
     return False

@@ -53,6 +53,14 @@ Overview job percentage keys ending in `_pct` use percentage points (for example
 
 The UI refresh behavior and detail rendering belong to the static viewer. FSE Web does not query a database or trigger research work on page load or refresh.
 
+### Optional `policy.stability.assurance` Snapshot
+
+A publisher may include `policy.stability.assurance` to report continuity acceptance evidence. The object has `schema_version: 1`, `status` (`pending`, `failed`, `passed`, or `insufficient`), string `release`, Unix-seconds `observed_at`, short field-name strings in `missing`, and `coverage`, a map from metric names to `{verified, required}` nonnegative integers. It may also include `interventions` (metric names mapped to nonnegative counts), nonnegative integer `offline_handoffs`, `recoveries` (a list of `{at, kind, outcome, request}`), and `usage` (categories mapped to `{input_tokens, cached_input_tokens, output_tokens, calls}`, each a nonnegative integer).
+
+The publisher owns the required metrics, identities, freshness checks and observation window. Set `stale` explicitly. A verified autonomous run requires `passed`, a nonempty release, a valid timestamp, `stale: false`, a current parent report, empty `missing`, and nonempty coverage with every positive target met. It also requires at least one offline handoff, a nonempty map of zero intervention counts, a recovery list (possibly empty), and a nonempty usage map with cached input bounded by total input. Validation checks all entries before limiting the displayed rows.
+
+Older snapshots keep their individual stability and usage sections. Missing assurance evidence is labeled unpublished. The viewer escapes displayed strings and limits recovery history to the latest 32 entries. This read-only view grants no authority to dispatch or release work.
+
 ### Optional policy.discovery Snapshot
 
 The Web snapshot may contain policy.discovery with schema version 1, string task, ISO 8601 updated_at, string state, string reason, and nullable ISO 8601 next_check_at. Supported states are computing, researching, discovering, supplementing, ready, waiting_evidence, blocked, failed, and paused. Optional counts and targets contain integer ideas, hypotheses, and ready. Optional history contains integer indexed, blocked, and unresolved. Additional optional sections are topics, sources, events, usage, and acceptance. Display only bounded, escaped, sanitized text. Source URLs require public HTTPS destinations and must never trigger automatic requests. Missing fields and missing discovery objects remain valid.

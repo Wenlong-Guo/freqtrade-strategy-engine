@@ -50,8 +50,9 @@ test("scatter keeps zeroes, filters incomplete metrics and escapes parameter key
 test("service stability and independent strategy release remain separate", () => {
   const s = { clears_release: false, all_measured_checks_passed: true };
   const html = view("oversight(report)", {row, report: {stability:s}});
-  assert.match(html, /运行验收<\/dt><dd>通过/);
-  assert.doesNotMatch(view("oversight(report)", {row, report:{stability:{clears_release:true}}}), /运行验收<\/dt><dd>通过/);
+  assert.match(html, /已测分项<\/dt><dd>通过/);
+  assert.match(html, /连续运行验收证据未发布/);
+  assert.doesNotMatch(view("oversight(report)", {row, report:{stability:{clears_release:true}}}), /已测分项<\/dt><dd>通过/);
 });
 test("comparison only pairs project-referenced controls of the verified window and fee", () => {
   const a = {...row, iteration:1, validated:true, fee:"A", window:"T", net_usdt:12, metrics_basis:"account_review"};
@@ -82,6 +83,41 @@ test("incomplete evidence cannot imply acceptance, a switch, or a clean history"
   const html = view("oversight(report)", {row, report: {stability: {handoff_evidence: {},
     direction_changes: null, reset_history: false, acceptance: {passed: true}}}});
   assert.doesNotMatch(html, /已换方向|无重置|运行验收<\/dt><dd>通过/);
+});
+test("assurance is optional, requires complete positive-denominator coverage, and escapes untrusted fields", () => {
+  const run = (report) => view("oversight(report)", {row, report});
+  assert.match(run({}), /连续运行验收证据未发布/);
+  const assurance = {schema_version:1, status:"passed", stale:false, release:"<release>", observed_at:1700000000,
+    missing:[], coverage:{uptime:{verified:8,required:8}}, interventions:{manual_dispatch:0,direction_change:0},
+    offline_handoffs:2, recoveries:[{at:1700000001,kind:"<restart>",outcome:"recovered",request:"<request>"}],
+    usage:{research:{input_tokens:12,cached_input_tokens:3,output_tokens:4,calls:2}}};
+  const html = run({stability:{assurance}});
+  assert.match(html, /状态<\/dt><dd>通过/);
+  assert.match(html, /&lt;release&gt;/);
+  assert.match(html, /&lt;restart&gt;/);
+  assert.match(html, /&lt;request&gt;/);
+  assert.match(html, /缓存输入/);
+  assert.doesNotMatch(html, /<release>|<restart>|<request>/);
+  assert.match(run({stability:{assurance:{...assurance,coverage:{}}}}), /状态<\/dt><dd>待核验/);
+  assert.match(run({stability:{assurance:{...assurance,coverage:{uptime:{verified:0,required:0}}}}}), /状态<\/dt><dd>待核验/);
+  assert.match(run({stability:{assurance:{...assurance,missing:["usage"]}}}), /状态<\/dt><dd>待核验/);
+  assert.match(run({stability:{assurance:{...assurance,missing:""}}}), /状态<\/dt><dd>待核验/);
+  assert.match(run({stability:{assurance:{...assurance,stale:true}}}), /陈旧标记<\/dt><dd>是/);
+  assert.match(run({stale:true,stability:{assurance}}), /状态<\/dt><dd>待核验/);
+  const coverage = Object.fromEntries(Array.from({length:64}, (_, i) => [i,{verified:1,required:1}]));
+  coverage.last = {verified:0,required:1};
+  for (const change of [{coverage}, {usage:{}}, {stale:undefined}, {release:" "}, {interventions:{}},
+    {offline_handoffs:0}, {interventions:{manual:1}}, {recoveries:[{}]}, {observed_at:0},
+    {usage:{research:{...assurance.usage.research,cached_input_tokens:15}}}])
+    assert.match(run({stability:{assurance:{...assurance,...change}}}), /状态<\/dt><dd>待核验/);
+  assert.match(view("oversight(null)", {row,report:null}), /证据未发布/);
+  const malformed = run({stability:{assurance:{schema_version:"1",status:"<script>",coverage:["bad"],
+    missing:"bad",interventions:"bad",usage:{bad:{input_tokens:-1}},recoveries:[null,"bad"]}}});
+  assert.match(malformed, /状态未知/);
+  assert.doesNotMatch(malformed, /<script>/);
+});
+test("awaiting response phase is localized", () => {
+  assert.match(view("title('awaiting_response')", {row,report}), /等待响应/);
 });
 test("discovery handles legacy, escaped event text, targets and partial acceptance", () => {
   const run = (report) => view("discoveryView(report)", {row, report});

@@ -6,11 +6,13 @@ Each research task defines a goal, a baseline, and acceptance criteria. Every it
 
 The project is under development.
 
-## Version 0.5.0
+## Version 0.6.0
 
 A project can audit the five installed skills and their references with `fse doctor --verify-skills`. Install the skills from the same distribution as the CLI. This check compares each managed Markdown file with the bundled SHA-256 inventory after newline normalization. Project-specific skills may coexist under distinct names.
 
-After a failed continuation command, a host that has verified its original delayed response can use `fse loop reconcile --task TASK --expected-revision N --expected-request-sha256 SHA`. This checks completed archives and reconstructs the exact outstanding request without running analysis. It restores only the failed callback. A changed budget, intervening pause, changed worker recipe, or mismatched evidence blocks recovery.
+An asynchronous project can return `defer` with verdict `awaiting_response`. The worker releases its claim and preserves the original request, step and budget. The CLI and MCP report the waiting phase and `awaiting_request_sha256`. Further worker passes leave the callback idle. The [monitoring view](WEB.md) can display the project's continuity evidence and usage separately from individual checks.
+
+After verifying the original delayed response, the authorized host can use `fse loop reconcile --task TASK --expected-revision N --expected-request-sha256 SHA`. This checks the original evidence and reconstructs the exact outstanding request without running analysis. The host callback must consume the saved response idempotently. Recovery also supports `command_failed` and `timed_out` faults with completed native jobs. A changed budget, intervening pause, changed worker recipe or mismatched evidence blocks recovery.
 
 An automatic recovery can require both `--expected-revision` and `--expected-request-sha256` on `loop resume`. Keep the original task and its worker configuration. See [continuation and recovery](skills/fse-loop/references/continuation.md) and [search accounting](skills/fse-search/references/spec-and-accounting.md).
 

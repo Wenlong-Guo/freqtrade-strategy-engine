@@ -57,6 +57,7 @@ const labels = {
   planning: "研究规划",
   deciding: "研究决策中",
   awaiting_decision: "待分析",
+  awaiting_response: "等待响应",
   awaiting_native: "等待原生计算",
   waiting_recovery: "等待恢复",
   native_dispatch: "派发中",
@@ -456,14 +457,17 @@ function handoffDetails(s) {
       [num(r.step), job(r.source_iteration), job(r.successor_iteration), txt(r.verdict),
         r.switched === true && changes.has(r.step) ? "已换方向" : "—", txt(r.request?.slice?.(0, 12))]), [3]));
 }
-function oversight(report) {
-  const s = report.stability || {}, u = report.usage;
+function oversight(report = {}) {
+  report = report && typeof report === "object" && !Array.isArray(report) ? report : {};
+  const s = report.stability && typeof report.stability === "object" && !Array.isArray(report.stability)
+    ? report.stability : {}, u = report.usage;
   return head("稳定性与 AI 用量", esc(report.baseline) + " · " + esc(report.policy_version)) +
+    assuranceView(s.assurance, report) +
     totals(continuity(s)) +
     block("服务与研究接续", info({
       当前阶段: title(s.research_phase), 最近采样: date(s.sampled),
       健康起点: date(s.continuous_since), 最早验收: date(s.earliest_review),
-      采样缺口: num(s.sampling_gaps), 运行验收: s.all_measured_checks_passed === true ? "通过" : "待核验",
+      采样缺口: num(s.sampling_gaps), 已测分项: s.all_measured_checks_passed === true ? "通过" : "待核验",
     }) + (s.issues?.length ? warn(s.issues) : "") +
       table(["检查项", "结果"], Object.entries(s.checks || {}).map(([key, ok]) =>
         [esc(checks[key] || key), ok === true ? tag("completed") : "待核验"]))) +
@@ -479,6 +483,59 @@ function oversight(report) {
         [num(v.step), txt(v.action), txt(v.verdict),
           v.delivered === true ? "已送达" : v.delivered === false ? "未核验" : num(v.delivered),
           v.accepted === true ? "已受理" : v.accepted === false ? "未受理" : "—"]), [2]));
+}
+function assuranceView(assurance, report = {}) {
+  if (!assurance || typeof assurance !== "object" || Array.isArray(assurance))
+    return empty("连续运行验收证据未发布；旧版稳定性与用量信息仍可查看");
+  const statuses = { pending: "待验收", failed: "未通过", passed: "通过", insufficient: "证据不足" };
+  const coverage = assurance.coverage && typeof assurance.coverage === "object" && !Array.isArray(assurance.coverage)
+    ? Object.entries(assurance.coverage) : [];
+  const missingValid = Array.isArray(assurance.missing) && assurance.missing.every(x => typeof x === "string");
+  const missing = missingValid ? assurance.missing.slice(0, 64) : [];
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const nonempty = s => typeof s === "string" && s.trim().length > 0;
+  const validCoverage = coverage.length > 0 && coverage.every(([key, v]) => nonempty(key) &&
+    count(v?.verified) && count(v?.required) && v.required > 0 && v.verified >= v.required);
+  const validMap = (value, valid) => value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length > 0 && Object.entries(value).every(([key, v]) => nonempty(key) && valid(v));
+  const validInterventions = validMap(assurance.interventions, n => n === 0);
+  const usageFields = ["input_tokens", "cached_input_tokens", "output_tokens", "calls"];
+  const validUsage = validMap(assurance.usage, v => v && typeof v === "object" && !Array.isArray(v) &&
+    usageFields.every(k => count(v[k])) && v.cached_input_tokens <= v.input_tokens);
+  const validRecoveries = Array.isArray(assurance.recoveries) && assurance.recoveries.every(x => x &&
+    typeof x === "object" && !Array.isArray(x) && (nonempty(x.at) || Number.isFinite(x.at)) &&
+    Number.isFinite(moment(x.at)) && ["kind", "outcome", "request"].every(k => nonempty(x[k])));
+  const fresh = assurance.stale === false &&
+    (report?.stale === undefined || report.stale === false);
+  const verified = assurance.schema_version === 1 && assurance.status === "passed" &&
+    nonempty(assurance.release) && Number.isFinite(assurance.observed_at) &&
+    assurance.observed_at > 0 && assurance.observed_at < 1e11 &&
+    missingValid && missing.length === 0 && validCoverage && validInterventions &&
+    count(assurance.offline_handoffs) && assurance.offline_handoffs > 0 &&
+    validRecoveries && validUsage && fresh;
+  const rawStatus = nonempty(assurance.status) && Object.hasOwn(statuses, assurance.status) ? assurance.status : "unknown";
+  const shownStatus = verified ? statuses.passed : rawStatus === "passed" ? "待核验" : (statuses[rawStatus] || "状态未知");
+  const objectRows = (value, fields) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.entries(value).slice(0, 64).map(([key, v]) => [txt(key), ...fields.map(field =>
+      Number.isInteger(v?.[field]) && v[field] >= 0 ? num(v[field], 0) : "—")]) : [];
+  const countRows = (value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.entries(value).slice(0, 64).map(([key, count]) => [txt(key),
+      Number.isInteger(count) && count >= 0 ? num(count, 0) : "—"]) : [];
+  const recoveries = Array.isArray(assurance.recoveries) ? assurance.recoveries.filter(x => x && typeof x === "object" && !Array.isArray(x)).slice(-32).reverse() : [];
+  return block("连续运行验收", info({
+    状态: shownStatus, 版本: txt(assurance.release), 验收时间: date(assurance.observed_at),
+    离线接续: Number.isInteger(assurance.offline_handoffs) && assurance.offline_handoffs >= 0 ? num(assurance.offline_handoffs, 0) : "—",
+    陈旧标记: fresh ? "否" : "是",
+  }) +
+    (missing.length ? block("缺少字段", missing.map(txt).join("、")) : "") +
+    block("验收覆盖", table(["指标", "已核验", "要求"], coverage.slice(0, 64).map(([key, v]) => [txt(key),
+      Number.isInteger(v?.verified) && v.verified >= 0 ? num(v.verified, 0) : "—",
+      Number.isInteger(v?.required) && v.required >= 0 ? num(v.required, 0) : "—"]), [0])) +
+    block("人工介入", table(["类别", "次数"], countRows(assurance.interventions), [0])) +
+    block("模型用量", table(["类别", "输入 Token", "缓存输入", "输出 Token", "调用次数"],
+      objectRows(assurance.usage, usageFields), [0])) +
+    block("恢复记录", table(["时间", "类型", "结果", "请求"], recoveries.map(x =>
+      [date(x.at), txt(x.kind), txt(x.outcome), txt(x.request)]), [1, 2, 3])));
 }
 function discoveryView(report) {
   const d = report?.discovery;
