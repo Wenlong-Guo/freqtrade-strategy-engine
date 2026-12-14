@@ -226,14 +226,21 @@ class LoopAcceptanceTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             native_runs = list(pool.map(lambda _: self.run_worker(), range(2)))
         status = self.command("loop", "status", "--task", TASK)
-        self.assertEqual([job["state"] for job in status["jobs"]], ["completed"], native_runs)
-        self.assertEqual(status["spent"], {"jobs": 1, "hyperopt_epochs": 0, "new_candidates": 0})
+        # A slower worker may already have admitted the saved successor. Verify the original by ID.
+        self.assertTrue(any(run.get("native", {}).get("job_id") == job_id
+                            and run["native"]["state"] == "completed" for run in native_runs), native_runs)
         events = self.command("status", "--events", "--limit", "100")["events"]
         completed = [event for event in events if event["job_id"] == job_id and event["kind"] == "job.completed"]
         self.assertEqual(len(completed), 1)
-        self.run_worker("--continuation-only")
-        status = self.command("loop", "status", "--task", TASK)
+        if status["phase"] == "decision_saved":
+            self.assertEqual([(j["job_id"], j["state"]) for j in status["jobs"]], [(job_id, "completed")])
+            self.assertEqual(status["spent"], {"jobs": 1, "hyperopt_epochs": 0, "new_candidates": 0})
+            self.run_worker("--continuation-only")
+            status = self.command("loop", "status", "--task", TASK)
         self.assertEqual(status["phase"], "awaiting_native")
+        self.assertEqual([job["state"] for job in status["jobs"]], ["queued"])
+        self.assertNotEqual(status["jobs"][0]["job_id"], job_id)
+        self.assertEqual(status["spent"], {"jobs": 2, "hyperopt_epochs": 0, "new_candidates": 1})
         self.assertEqual(status["candidate"]["version"], FOLLOWUP)
         history = self.command("loop", "history", "--task", TASK)["decisions"]
         self.assertEqual(history[1]["decision"]["verdict"], "rejected")
