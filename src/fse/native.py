@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from .archive import MAX_ARTIFACT_BYTES, MAX_BUNDLE_BYTES
+from .archive import MAX_ARTIFACT_BYTES, MAX_BUNDLE_BYTES, MAX_HYPEROPT_BYTES, artifact_limit
 from .dispatch import mark_dispatch
 from .spec import DIGEST, ValidationError, digest, encode_json, parse_json
 
@@ -56,9 +56,10 @@ class NativeOutcome:
     files: dict[str, bytes]
 
 
-def _read_artifact(path: Path, remaining: int, *, expected_sha256: str | None = None) -> bytes:
+def _read_artifact(path: Path, remaining: int, *, expected_sha256: str | None = None,
+                   hyperopt: bool = False) -> bytes:
     """Verify the opened object and each bounded read against its frozen identity."""
-    limit = min(remaining, MAX_ARTIFACT_BYTES)
+    limit = min(remaining, artifact_limit(f"result/{path.name}", "result") if hyperopt else MAX_ARTIFACT_BYTES)
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode) or path.resolve(strict=True) != path.absolute():
         raise ValidationError("Native evidence must be a regular file without redirection.")
@@ -483,7 +484,7 @@ def _archive_hyperopt_results(work: Path) -> None:
     if not result.is_file() or result.is_symlink():
         raise ValidationError("Native Hyperopt result is missing or is a link")
     _atomic_write(work / "out" / ".last_result.json", raw)
-    _atomic_write(work / "out" / name, _read_artifact(result, MAX_ARTIFACT_BYTES))
+    _atomic_write(work / "out" / name, _read_artifact(result, MAX_HYPEROPT_BYTES, hyperopt=True))
 
 
 def _hyperopt_execution(log: bytes) -> dict[str, Any]:
@@ -773,7 +774,9 @@ def collect_backtest(work: Path, job_id: str, input_sha256: str) -> NativeOutcom
     remaining = MAX_BUNDLE_BYTES - len(raw_terminal)
     for name, sha in expected.items():
         path = out / name
-        raw = _read_artifact(path, remaining, expected_sha256=sha)
+        hyperopt = (terminal["exit_code"] == 0 and request["spec"]["execution"]["kind"] == "hyperopt"
+                    and terminal.get("kind") == "hyperopt" and "/" not in name and name.endswith(".fthypt"))
+        raw = _read_artifact(path, remaining, expected_sha256=sha, hyperopt=hyperopt)
         remaining -= len(raw)
         files[f"result/{name}"] = raw
     metadata = {key: terminal.get(key) for key in (

@@ -262,6 +262,7 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
                  "budget_exhausted": "verify_authorization"}.get(kind)
     return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
             "pause_origin": origin, "pause_kind": kind, "resume_condition": condition,
+            "fault_request_sha256": (record.get("request") or {}).get("request_sha256") if origin == "fault" else None,
             "reserved_hyperopt_epochs": record["spent"]["hyperopt_epochs"] +
                 sum(item.get("spent", 0) for item in record.get("grants", [])),
             "budget_remaining": original_remaining, "authorized_budget_remaining": _remaining(record),
@@ -315,7 +316,32 @@ def _evidence_identity(store: Store, record: dict[str, Any]) -> None:
             _analysis(store, job["job_id"], _verified_result(store, job), ref)
 
 
-def _request(store: Store, record: dict[str, Any], settings: WorkerSettings) -> dict[str, Any] | None:
+def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
+                    expected_revision: int, expected_request_sha256: str) -> dict[str, Any]:
+    """Recover a failed callback only when its complete frozen request still matches."""
+    record = store.loop_get(task)
+    request = (record or {}).get("request")
+    if (not record or type(expected_revision) is not int or record["revision"] != expected_revision
+            or not isinstance(expected_request_sha256, str) or not DIGEST.fullmatch(expected_request_sha256)
+            or record["task"] != task or record["state"] != "paused" or record.get("pause_origin") != "fault"
+            or record["pause_reason"] != "Project continuation failed (command_failed)."
+            or record.get("pending") is not None or record.get("claim") is not None or not record["jobs"]
+            or not isinstance(request, dict) or request.get("request_sha256") != expected_request_sha256
+            or settings.profile != record["profile"] or _recipe(settings) != record["recipe_sha256"]
+            or not request.get("evidence") or any(e.get("state") != "completed" for e in request["evidence"])):
+        raise ValidationError("No matching failed continuation checkpoint.")
+    if record["source"] is not None:
+        verify_external(store.project.root, record["source"])
+    if _request(store, record, settings, verify_only=True) != request:
+        raise ValidationError("The original continuation evidence or authorization has changed.")
+    updated = {**record, "state": "active", "pause_reason": None, "pause_origin": None}
+    if store.loop_update(task, expected_revision, updated) is None:
+        raise ValidationError("The saved checkpoint changed during recovery.")
+    return loop_status(store, task)
+
+
+def _request(store: Store, record: dict[str, Any], settings: WorkerSettings, *,
+             verify_only: bool = False) -> dict[str, Any] | None:
     from .worker import _analyze
 
     evidence: list[dict[str, Any]] = []
@@ -331,7 +357,7 @@ def _request(store: Store, record: dict[str, Any], settings: WorkerSettings) -> 
         result = _verified_result(store, job)
         analysis = _analysis(store, job["job_id"], result, ref)
         if job["state"] == "completed" and analysis is None:
-            if settings.analysis is not None:
+            if settings.analysis is not None and not verify_only:
                 attempt = _analyze(store, settings.profile, job["job_id"], settings.analysis, retry_interrupted=True)
                 if attempt["analysis_state"] == "claimed" or attempt.get("analysis_failure") == "worker_interrupted":
                     return None

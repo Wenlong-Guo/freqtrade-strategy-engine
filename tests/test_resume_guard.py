@@ -40,6 +40,44 @@ class ResumeGuardTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.resume()
 
+    def reconcile(self):
+        from fse.loop import reconcile_fault
+        return reconcile_fault(self.store, "example", self.settings,
+                               expected_revision=9, expected_request_sha256="b"*64)
+
+    def fault(self):
+        self.row.update(pause_origin="fault", pending=None, claim=None, source=None,
+                        pause_reason="Project continuation failed (command_failed).",
+                        request={"request_sha256": "b"*64, "evidence": [{"state": "completed"}]},
+                        jobs=[{"job_id": "test"}])
+
+    def test_reconcile_preserves_request_and_never_retries_a_race(self):
+        self.fault()
+        with patch("fse.loop._request", return_value=self.row["request"]) as recheck:
+            self.reconcile()
+            recheck.assert_called_once_with(self.store, self.row, self.settings, verify_only=True)
+            updated = self.store.loop_update.call_args.args[2]
+            self.assertEqual(updated, dict(self.row, state="active", pause_reason=None, pause_origin=None))
+            self.store.loop_update.reset_mock()
+            self.store.loop_update.return_value = None
+            with self.assertRaises(ValidationError):
+                self.reconcile()
+            self.store.loop_update.assert_called_once()
+
+    def test_reconcile_fails_closed_on_other_faults_or_changed_evidence(self):
+        self.fault()
+        for key, value in (("revision", 10), ("pause_origin", "operator"), ("pause_origin", "planner"),
+                           ("pause_reason", "bad archive"), ("request", None), ("jobs", []),
+                           ("profile", "other"), ("recipe_sha256", "other"), ("state", "active"),
+                           ("claim", {"id": "one"}), ("pending", {})):
+            with self.subTest(key=key), self.assertRaises(ValidationError):
+                self.store.loop_get.return_value = dict(self.row, **{key: value})
+                self.reconcile()
+        self.store.loop_get.return_value = self.row
+        with patch("fse.loop._request", return_value={"request_sha256": "b"*64}), self.assertRaises(ValidationError):
+            self.reconcile()
+        self.store.loop_update.assert_not_called()
+
     def test_recovery_does_not_retry_an_intervening_write(self):
         self.store.loop_update.return_value = None
         with self.assertRaises(ValidationError):

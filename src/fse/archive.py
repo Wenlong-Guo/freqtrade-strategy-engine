@@ -13,6 +13,7 @@ from .spec import ValidationError
 
 CHUNK_BYTES = 256 * 1024
 MAX_ARTIFACT_BYTES = 256 * 2**20
+MAX_HYPEROPT_BYTES = 384 * 2**20
 MAX_BUNDLE_BYTES = 512 * 2**20
 INVALID_COMPONENT = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 WINDOWS_RESERVED = getattr(ntpath, "isreserved", None)
@@ -24,12 +25,20 @@ def _reserved(part: str) -> bool:
     return PureWindowsPath(part).is_reserved()
 
 
+def artifact_limit(path: str, group: str) -> int:
+    """Only a direct, named Hyperopt result may use the larger single-file allowance."""
+    if group == "result" and re.fullmatch(r"result/[^/]+\.fthypt", path):
+        return MAX_HYPEROPT_BYTES
+    return MAX_ARTIFACT_BYTES
+
+
 def manifest(files: Mapping[str, bytes], group: str) -> list[dict[str, Any]]:
     paths: set[str] = set()
     directories: set[str] = set()
     records = []
-    if sum(map(len, files.values())) > MAX_BUNDLE_BYTES or any(len(content) > MAX_ARTIFACT_BYTES
-                                                            for content in files.values()):
+    if sum(map(len, files.values())) > MAX_BUNDLE_BYTES or any(
+        len(content) > artifact_limit(path, group) for path, content in files.items()
+    ):
         raise ValidationError("Archive exceeds the input or result bundle capacity.")
     for path, content in sorted(files.items()):
         parts = path.split("/")

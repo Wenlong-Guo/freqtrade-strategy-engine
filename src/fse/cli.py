@@ -18,7 +18,7 @@ from .execution import (
     verify_archive,
 )
 from .grants import grant_hyperopt
-from .loop import loop_status, preflight, set_pause, start_loop
+from .loop import loop_status, preflight, reconcile_fault, set_pause, start_loop
 from .project import Project, available_backends
 from .release import release_report
 from .spec import MAX_SPEC_BYTES, Spec, ValidationError, encode_json, exact_object, parse_json
@@ -86,12 +86,12 @@ def _parser() -> argparse.ArgumentParser:
     grant.add_argument("--file", required=True, help="grant authorization JSON file or - for stdin")
     grant.add_argument("--resume", action="store_true",
                        help="explicitly resume a budget-exhausted loop when its saved request still fits")
-    for name in ("status", "history", "pause", "resume"):
+    for name in ("status", "history", "pause", "resume", "reconcile"):
         loop_action = loop_commands.add_parser(name)
         loop_action.add_argument("--task", required=True, help="loop task identifier")
-        if name == "resume":
-            loop_action.add_argument("--expected-revision", type=int)
-            loop_action.add_argument("--expected-request-sha256")
+        if name in ("resume", "reconcile"):
+            loop_action.add_argument("--expected-revision", type=int, required=name == "reconcile")
+            loop_action.add_argument("--expected-request-sha256", required=name == "reconcile")
         if name == "pause":
             loop_action.add_argument("--reason", help="operator reason to record")
     search = commands.add_parser("search", help="plan and reconcile a frozen indicator search")
@@ -269,6 +269,10 @@ def main(argv: list[str] | None = None) -> int:
                     result = {"task": args.task, "decisions": durable.loop_history(args.task)}
                 elif args.action == "status":
                     result = loop_status(durable, args.task)
+                elif args.action == "reconcile":
+                    result = reconcile_fault(durable, args.task, WorkerSettings.load(durable),
+                                             expected_revision=args.expected_revision,
+                                             expected_request_sha256=args.expected_request_sha256)
                 else:
                     settings = WorkerSettings.load(durable) if args.action == "resume" else None
                     result = set_pause(durable, args.task, settings, getattr(args, "reason", None),

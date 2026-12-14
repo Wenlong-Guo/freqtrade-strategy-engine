@@ -251,6 +251,32 @@ class LoopAcceptanceTests(unittest.TestCase):
         history = self.command("loop", "history", "--task", TASK)["decisions"]
         self.assertEqual(history[-1]["decision"]["verdict"], "pass")
 
+    def test_failed_callback_reuses_exact_completed_job_once(self):
+        self.command("loop", "start", "--file", str(self.start_input()))
+        for _ in range(2):
+            self.run_worker("--continuation-only")
+        self.run_worker("--native-only")
+        script = self.source / "continuation.py"
+        original = script.read_bytes()
+        script.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        self.run_worker("--continuation-only")
+        paused = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(paused["pause_origin"], "fault")
+        self.assertEqual([job["state"] for job in paused["jobs"]], ["completed"])
+        script.write_bytes(original)
+        args = ("loop", "reconcile", "--task", TASK, "--expected-revision", str(paused["revision"]),
+                "--expected-request-sha256", paused["fault_request_sha256"])
+        active = self.command(*args)
+        self.assertEqual(active["phase"], "awaiting_decision")
+        self.assertEqual(active["spent"], paused["spent"])
+        self.assertEqual(active["jobs"], paused["jobs"])
+        self.assertNotEqual(self.command(*args, check=False)["returncode"], 0)
+        self.run_worker("--continuation-only")
+        saved = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(saved["phase"], "decision_saved")
+        self.assertEqual(saved["decision"]["request_sha256"], paused["fault_request_sha256"])
+        self.assertEqual(saved["spent"], paused["spent"])
+
     def test_requested_work_beyond_budget_exhausts_without_submission(self):
         input_path = self.start_input(jobs=0)
         self.command("loop", "start", "--file", str(input_path))

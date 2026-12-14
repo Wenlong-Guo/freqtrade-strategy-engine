@@ -9,6 +9,8 @@ description: Plan and reconcile a bounded indicator or parameter search using tr
 
 Read the host's training window, reference identity, authorized budget and sampling constraints. Count legal points, triggered combinations, distinct execution paths and timing separately. A change in filled quantity or capital usage may matter even when timing is identical. Verify behavior in the native engine. Separate technical checks from formal epochs and preserve both receipts.
 
+Before sizing a formal run, verify the pilot result, log sizes and saved count. Apply the host's headroom, deadline and remaining authorization. Each input or result group is limited to 512 MiB. A direct native result at `result/<name>.fthypt` can occupy 384 MiB. Other files remain limited to 256 MiB. Preserve the capacity assumptions of a frozen budget.
+
 For a meaningful large space, use programmatic sampling. Avoid manual one-point loops. Freeze exact epoch counts and capacity reasons. A missing authorization leaves the design waiting. Invalid evidence blocks search. Reconcile all native outcomes, including duplicate and skipped work, before handing off a single fixed candidate or a documented rejection. Never use a sealed evaluation window for selection.
 
 

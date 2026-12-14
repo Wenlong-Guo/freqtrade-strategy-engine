@@ -10,6 +10,8 @@ The project is under development.
 
 A project can audit the five installed skills and their references with `fse doctor --verify-skills`. Install the skills from the same distribution as the CLI. This check compares each managed Markdown file with the bundled SHA-256 inventory after newline normalization. Project-specific skills may coexist under distinct names.
 
+After a failed continuation command, a host that has verified its original delayed response can use `fse loop reconcile --task TASK --expected-revision N --expected-request-sha256 SHA`. This checks completed archives and reconstructs the exact outstanding request without running analysis. It restores only the failed callback. A changed budget, intervening pause, changed worker recipe, or mismatched evidence blocks recovery.
+
 An automatic recovery can require both `--expected-revision` and `--expected-request-sha256` on `loop resume`. Keep the original task and its worker configuration. See [continuation and recovery](skills/fse-loop/references/continuation.md) and [search accounting](skills/fse-search/references/spec-and-accounting.md).
 
 ## Research monitoring
@@ -124,7 +126,7 @@ fse analyze --job JOB_ID --id ANALYSIS_ID
 
 `run` uses the installed `freqtrade` CLI or the executable selected with `--executable`. Use `execution.options.freqtrade_version` to require a specific engine version. Use trusted strategy code and a research config with `dry_run` enabled. FSE archives the frozen bytes and claims the job once before launch in `.fse/work/`. Reissuing `run` for a `claimed` job reconciles a terminal receipt or reports `receipt_pending`. A completed job reads from the database. FSE verifies the archived bytes before reclaiming terminal scratch space.
 
-The preview accepts up to 256 MiB per artifact and 512 MiB per input or result group. Keep work directories available while a job or its analysis is pending.
+The preview accepts 512 MiB per input or result group. Individual files are limited to 256 MiB, except for a native Hyperopt result in `result/<name>.fthypt` (384 MiB). All paths retain the same SHA-256 checks. Keep work directories available while a job or its analysis is pending.
 
 | `execution.kind` | Native operation | Frozen options |
 | --- | --- | --- |
