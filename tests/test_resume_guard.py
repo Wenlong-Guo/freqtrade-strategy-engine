@@ -64,6 +64,18 @@ class ResumeGuardTest(unittest.TestCase):
                 self.reconcile()
             self.store.loop_update.assert_called_once()
 
+    def test_legacy_timeout_requires_reconciliation_and_rejects_an_operator_race(self):
+        self.fault()
+        self.row["pause_reason"] = "Project continuation failed (timed_out)."
+        with self.assertRaises(ValidationError):
+            set_pause(self.store, "example", self.settings, None)
+        self.store.loop_update.assert_not_called()
+        with patch("fse.loop._request", return_value=self.row["request"]):
+            self.store.loop_update.return_value = None
+            with self.assertRaises(ValidationError):
+                self.reconcile()
+        self.store.loop_update.assert_called_once()
+
     def test_reconcile_fails_closed_on_other_faults_or_changed_evidence(self):
         self.fault()
         for key, value in (("revision", 10), ("pause_origin", "operator"), ("pause_origin", "planner"),

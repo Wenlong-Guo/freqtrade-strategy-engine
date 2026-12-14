@@ -58,6 +58,7 @@ const labels = {
   deciding: "研究决策中",
   awaiting_decision: "待分析",
   awaiting_response: "等待响应",
+  verify_response: "核对原始响应",
   awaiting_native: "等待原生计算",
   waiting_recovery: "等待恢复",
   native_dispatch: "派发中",
@@ -179,6 +180,7 @@ let data = { tasks: [], jobs: [] },
   task = "",
   cache = new Map(),
   revision = 0,
+  disconnected = false,
   loading = false;
 const filters = {};
 function pageRows(key, list, fn, per = 20) {
@@ -402,9 +404,14 @@ function overview(rows, t) {
   return html;
 }
 function taskPolicy(t = data.tasks.find((r) => r.task === task)) {
-  if (t?.policy) return t.policy;
   const report = data.policy;
-  return report && (report.task ? report.task === task : data.tasks.length === 1) ? report : {};
+  const shared = report && (report.task ? report.task === task : data.tasks.length === 1) ? report : {};
+  if (!t?.policy) return shared;
+  if (t.task !== task || (t.policy.task && t.policy.task !== task)) return {};
+  // A task-local discovery report may accompany a separate project stability report.
+  if (t.policy.stability === undefined && shared.stability)
+    return { ...t.policy, stability: shared.stability, stale: shared.stale || t.policy.stale };
+  return t.policy;
 }
 function searchReview(j) {
   const row = taskPolicy().searches?.[j.iteration];
@@ -484,6 +491,11 @@ function oversight(report = {}) {
           v.delivered === true ? "已送达" : v.delivered === false ? "未核验" : num(v.delivered),
           v.accepted === true ? "已受理" : v.accepted === false ? "未受理" : "—"]), [2]));
 }
+function snapshotCurrent() {
+  const age = Date.now() - moment(data.generated_at);
+  return !disconnected && Number.isFinite(age) && Math.abs(age) <= 90000 &&
+    data.stale !== true && data.snapshot?.consistent !== false && data.export_complete !== false;
+}
 function assuranceView(assurance, report = {}) {
   if (!assurance || typeof assurance !== "object" || Array.isArray(assurance))
     return empty("连续运行验收证据未发布；旧版稳定性与用量信息仍可查看");
@@ -505,7 +517,7 @@ function assuranceView(assurance, report = {}) {
   const validRecoveries = Array.isArray(assurance.recoveries) && assurance.recoveries.every(x => x &&
     typeof x === "object" && !Array.isArray(x) && (nonempty(x.at) || Number.isFinite(x.at)) &&
     Number.isFinite(moment(x.at)) && ["kind", "outcome", "request"].every(k => nonempty(x[k])));
-  const fresh = assurance.stale === false &&
+  const fresh = snapshotCurrent() && assurance.stale === false && report?.stability?.stale !== true &&
     (report?.stale === undefined || report.stale === false);
   const verified = assurance.schema_version === 1 && assurance.status === "passed" &&
     nonempty(assurance.release) && Number.isFinite(assurance.observed_at) &&
@@ -1184,7 +1196,7 @@ async function render() {
                 决策步数: num(x.step),
                 剩余额度: budget(x.budget_remaining),
                 截止时间: date(x.deadline),
-                下一步: txt(x.next_action),
+                下一步: x.next_action === "verify_response" ? title(x.next_action) : txt(x.next_action),
                 暂停原因: txt(x.pause_reason),
               }),
               tag(x.state),
@@ -1247,6 +1259,7 @@ async function refresh(force = false) {
     if (next.schema_version !== 1 || !Array.isArray(next.jobs) || !Array.isArray(next.tasks))
       throw Error("不支持的快照格式");
     const changed = next.generated_at !== data.generated_at || next.snapshotId !== data.snapshotId;
+    disconnected = false;
     data = next;
     if (!data.tasks.some((t) => t.task === task)) task = data.tasks[0]?.task || "";
     if (force || changed) {
@@ -1256,7 +1269,7 @@ async function refresh(force = false) {
     const age = Date.now() - moment(data.generated_at);
     $("sync").textContent = "快照 " + date(data.generated_at) + " · 15 秒刷新";
     notice(
-      !Number.isFinite(age) || age > 90000
+      !Number.isFinite(age) || Math.abs(age) > 90000 || next.stale === true
         ? "快照已过期。当前为历史数据，请核对发布器和连接。"
         : next.snapshot?.consistent === false
           ? "快照读取期间事件流发生变化，请刷新核对。"
@@ -1264,12 +1277,17 @@ async function refresh(force = false) {
             ? "快照尚未完整；部分作业详情或证据待导出。"
             : "",
     );
-    if (force || changed) {
+    if (location.hash === "#oversight") {
+      // A previously current snapshot can expire without changing its identifier.
+      await render();
+    } else if (force || changed) {
       const reading =
         document.querySelector("details[open]") || document.activeElement.matches("input,select");
       if (force || !reading) await render();
     }
   } catch (err) {
+    disconnected = true;
+    if (location.hash === "#oversight") await render();
     notice(err.message + "。保留上次读取的内容。");
   } finally {
     loading = false;

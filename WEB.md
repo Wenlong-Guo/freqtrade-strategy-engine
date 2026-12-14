@@ -59,7 +59,9 @@ A publisher may include `policy.stability.assurance` to report continuity accept
 
 The publisher owns the required metrics, identities, freshness checks and observation window. Set `stale` explicitly. A verified autonomous run requires `passed`, a nonempty release, a valid timestamp, `stale: false`, a current parent report, empty `missing`, and nonempty coverage with every positive target met. It also requires at least one offline handoff, a nonempty map of zero intervention counts, a recovery list (possibly empty), and a nonempty usage map with cached input bounded by total input. Validation checks all entries before limiting the displayed rows.
 
-Older snapshots keep their individual stability and usage sections. Missing assurance evidence is labeled unpublished. The viewer escapes displayed strings and limits recovery history to the latest 32 entries. This read-only view grants no authority to dispatch or release work.
+Older snapshots keep their individual stability and usage sections. Missing assurance evidence is labeled unpublished. The viewer withholds a pass when disconnected, when snapshot time differs by more than 90 seconds, or when the snapshot is marked inconsistent, stale or incomplete. The viewer escapes displayed strings and limits recovery history to the latest 32 entries. This read-only view grants no authority to dispatch or release work.
+
+The generic exporter projects an active wait without exporting raw requests. The host publisher supplies the separate assurance report under a task's policy or under a project policy bound to that task. The latter can coexist with exported task-local discovery. A task-local stability report takes precedence.
 
 ### Optional policy.discovery Snapshot
 

@@ -227,7 +227,8 @@ def _fault_code(record: dict[str, Any]) -> str | None:
     if record["state"] != "paused" or record.get("pause_origin") != "fault":
         return None
     if "fault_code" in record:
-        return record["fault_code"]
+        code = record["fault_code"]
+        return code if isinstance(code, str) else "unknown"
     # Older stores persisted the diagnostic only. Do not infer a fault from arbitrary host text.
     for code in RECONCILABLE_FAILURES:
         if record.get("pause_reason") == f"Project continuation failed ({code}).":
@@ -304,6 +305,8 @@ def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: 
         if settings is not None:
             if record["state"] not in {"paused", "active"}:
                 raise ValidationError("Only an active or paused research loop can be resumed.")
+            if _fault_code(record) in RECONCILABLE_FAILURES:
+                raise ValidationError("Verify the original reply and use loop reconcile for this callback.")
             if settings.profile != record["profile"] or _recipe(settings) != record["recipe_sha256"]:
                 raise ValidationError("Restore the originally authorized worker settings before resuming.")
             _evidence_identity(store, record)
@@ -318,6 +321,9 @@ def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: 
             if record["state"] not in {"active", "paused"}:
                 raise ValidationError("Only an active or waiting research loop can be paused.")
             updates = {"state": "paused", "pause_reason": why, "pause_origin": "operator", "claim": None}
+            if record.get("request") and (record.get("claim") or _fault_code(record) in RECONCILABLE_FAILURES):
+                # An operator pause can supersede an in-flight delivery or its fault, never its identity.
+                updates["awaiting_request_sha256"] = record["request"]["request_sha256"]
         if store.loop_update(task, record["revision"], {**record, **updates}) is not None:
             break
         if guarded:
@@ -349,19 +355,25 @@ def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
     waiting = (record["state"] == "active" and record.get("pause_origin") is None
                and record.get("awaiting_request_sha256") == expected_request_sha256)
     failed = (_fault_code(record) in RECONCILABLE_FAILURES
-              and record.get("awaiting_request_sha256") is None and bool(record["jobs"]))
+              and record.get("awaiting_request_sha256") is None
+              and (bool(record["jobs"]) or record["source"] is not None))
     if not (waiting or failed) or (record["jobs"] and any(
             e.get("state") != "completed" for e in request["evidence"])):
         raise ValidationError("No matching failed continuation checkpoint.")
-    if record["source"] is not None:
-        verify_external(store.project.root, record["source"])
-    if _request(store, record, settings, verify_only=True) != request:
-        raise ValidationError("The original continuation evidence or authorization has changed.")
-    updated = {**record, "state": "active", "pause_reason": None, "pause_origin": None,
-               "fault_code": None, "awaiting_request_sha256": None}
+    _verify_saved_request(store, record, settings)
+    updated = {**record, "state": "active", "pause_reason": None, "pause_origin": None}
+    updated.pop("fault_code", None)
+    updated.pop("awaiting_request_sha256", None)
     if store.loop_update(task, expected_revision, updated) is None:
         raise ValidationError("The saved checkpoint changed during recovery.")
     return loop_status(store, task)
+
+
+def _verify_saved_request(store: Store, record: dict[str, Any], settings: WorkerSettings) -> None:
+    if record["source"] is not None and record["jobs"]:
+        verify_external(store.project.root, record["source"])
+    if _request(store, record, settings, verify_only=True) != record["request"]:
+        raise ValidationError("The original continuation evidence or authorization has changed.")
 
 
 def _request(store: Store, record: dict[str, Any], settings: WorkerSettings, *,
@@ -519,7 +531,12 @@ def _tick(store: Store, record: dict[str, Any], settings: WorkerSettings) -> Non
     now = int(time.time())
     if record["claim"] and record["claim"]["expires"] > now:
         return
-    request = record["request"] or _request(store, record, settings)
+    request = record["request"]
+    if request is None:
+        request = _request(store, record, settings)
+    else:
+        # Files and grants may change after reconciliation, even when the database revision has not.
+        _verify_saved_request(store, record, settings)
     if request is None:
         return
     payload = encode_json(request).encode("ascii")

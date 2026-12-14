@@ -8,7 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, "../src/fse/web_static/app.j
 function view(expression, extra = {}) {
   const sandbox = { ...extra };
   return vm.runInNewContext(source.slice(0, source.indexOf('window.addEventListener("hashchange"')) + "\n" +
-    'task = "test"; data = { tasks: [{ task }], jobs: [row], policy: report };\n' + expression, sandbox);
+    'task = "test"; data = { tasks: [{ task }], jobs: [row], policy: report, generated_at:Date.now() };\n' + expression, sandbox);
 }
 const row = { task: "test", iteration: 7, job_id: "abc", kind: "hyperopt", stage: "search",
   progress: { epochs: 40 }, efficiency: { better: 6 } };
@@ -104,6 +104,15 @@ test("assurance is optional, requires complete positive-denominator coverage, an
   assert.match(run({stability:{assurance:{...assurance,missing:""}}}), /状态<\/dt><dd>待核验/);
   assert.match(run({stability:{assurance:{...assurance,stale:true}}}), /陈旧标记<\/dt><dd>是/);
   assert.match(run({stale:true,stability:{assurance}}), /状态<\/dt><dd>待核验/);
+  const scoped = {task:"test",stability:{assurance}};
+  for (const setup of ["data.generated_at -= 91000", "delete data.generated_at", "disconnected = true",
+    "data.snapshot = {consistent:false}", "data.export_complete = false", "data.stale = true"])
+    assert.match(view(setup + "; oversight(taskPolicy())", {row, report:scoped}), /状态<\/dt><dd>待核验/);
+  const local = "data.tasks[0].policy = {discovery:{}}; oversight(taskPolicy())";
+  assert.match(view(local, {row, report:scoped}), /状态<\/dt><dd>通过/);
+  assert.doesNotMatch(view(local, {row, report:{...scoped,task:"other"}}), /状态<\/dt><dd>通过/);
+  assert.doesNotMatch(view("data.tasks[0].policy={task:'other',stability:report.stability}; oversight(taskPolicy())",
+    {row, report:scoped}), /状态<\/dt><dd>通过/);
   const coverage = Object.fromEntries(Array.from({length:64}, (_, i) => [i,{verified:1,required:1}]));
   coverage.last = {verified:0,required:1};
   for (const change of [{coverage}, {usage:{}}, {stale:undefined}, {release:" "}, {interventions:{}},

@@ -263,6 +263,7 @@ class LoopAcceptanceTests(unittest.TestCase):
         paused = self.command("loop", "status", "--task", TASK)
         self.assertEqual(paused["pause_origin"], "fault")
         self.assertEqual(paused["fault_code"], "command_failed")
+        self.assertNotEqual(self.command("loop", "resume", "--task", TASK, check=False)["returncode"], 0)
         self.assertEqual([job["state"] for job in paused["jobs"]], ["completed"])
         script.write_bytes(original)
         args = ("loop", "reconcile", "--task", TASK, "--expected-revision", str(paused["revision"]),
@@ -373,6 +374,7 @@ class LoopAcceptanceTests(unittest.TestCase):
         self.assertEqual(paused["state"], "paused")
         self.assertEqual(paused["pause_origin"], "fault")
         self.assertEqual(paused["fault_code"], "timed_out")
+        self.assertNotEqual(self.command("loop", "resume", "--task", TASK, check=False)["returncode"], 0)
         script.write_bytes(original)
         reconciled = self.command(
             "loop", "reconcile", "--task", TASK, "--expected-revision", str(paused["revision"]),
@@ -384,6 +386,26 @@ class LoopAcceptanceTests(unittest.TestCase):
         saved = self.command("loop", "status", "--task", TASK)
         self.assertEqual(saved["phase"], "decision_saved")
         self.assertEqual(saved["decision"]["request_sha256"], paused["fault_request_sha256"])
+
+    def test_external_fault_cannot_be_replayed_via_pause_or_after_evidence_changes(self):
+        self.command("loop", "start", "--file", str(self.start_input()))
+        script = self.source / "continuation.py"
+        script.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        self.run_worker("--continuation-only")
+        original = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(original["fault_code"], "command_failed")
+        self.command("loop", "pause", "--task", TASK, "--reason", "operator")
+        wait = self.command("loop", "resume", "--task", TASK)
+        self.assertEqual(wait["phase"], "awaiting_response")
+        self.assertEqual(wait["awaiting_request_sha256"], original["fault_request_sha256"])
+        self.command("loop", "reconcile", "--task", TASK, "--expected-revision", str(wait["revision"]),
+                     "--expected-request-sha256", wait["awaiting_request_sha256"])
+        (self.source / "verdict.json").write_text("{}", encoding="utf-8")
+        self.run_worker("--continuation-only")
+        blocked = self.command("loop", "status", "--task", TASK)
+        self.assertEqual(blocked["fault_code"], "verification_failed")
+        self.assertEqual(blocked["spent"], original["spent"])
+        self.assertEqual(self.command("loop", "history", "--task", TASK)["decisions"], [])
 
     def assert_invalid_defer_rejected(self, response_fields):
         self.command("loop", "start", "--file", str(self.start_input()))

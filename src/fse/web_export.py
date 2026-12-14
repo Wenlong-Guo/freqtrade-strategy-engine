@@ -162,6 +162,9 @@ def export_snapshot(store: Any, directory: Path) -> dict[str, Any]:
                 value = value[:1000]
             if value is not None:
                 task_summary[key] = value
+        # Built-in stores persist the wait identity, while the CLI derives the phase on read.
+        if loop.get("state") == "active" and loop.get("awaiting_request_sha256"):
+            task_summary.update(phase="awaiting_response", next_action="verify_response")
         for job_row in jobs:
             job_id = str(job_row["job_id"])
             try:

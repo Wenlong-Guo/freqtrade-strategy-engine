@@ -86,6 +86,26 @@ class WebExportTests(unittest.TestCase):
             self.assertEqual(detail["job_revision"], overview["jobs"][0]["job_revision"])
             self.assertEqual(len(overview["snapshot_id"]), 64)
 
+    def test_deferred_loop_exports_phase_without_request_or_operator_override(self):
+        class WaitingStore(FakeStore):
+            def loop_get(self, task):
+                return {"state": state, "awaiting_request_sha256": "a" * 64, "request": {"private": True}}
+
+        for state in ("active", "paused"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / "snapshot"
+                export_snapshot(WaitingStore(), root)
+                raw = (root / "overview.json").read_text(encoding="utf-8")
+                task = json.loads(raw)["tasks"][0]
+                self.assertNotIn("a" * 64, raw)
+                self.assertNotIn("private", raw)
+                if state == "active":
+                    self.assertEqual(task["phase"], "awaiting_response")
+                    self.assertEqual(task["next_action"], "verify_response")
+                else:
+                    self.assertNotIn("phase", task)
+                    self.assertNotIn("next_action", task)
+
     def test_budget_stage_fee_projection_is_allowlisted_and_unknown_safe(self):
         self.assertEqual(_safe_budget({"jobs": 2, "password": 4, "extra": "secret"}), {"jobs": 2})
         self.assertEqual(_stage({"execution": {"kind": "hyperopt"}}), "search")
