@@ -14,6 +14,8 @@ An asynchronous project can return `defer` with verdict `awaiting_response`. The
 
 After verifying the original delayed response, the authorized host can use `fse loop reconcile --task TASK --expected-revision N --expected-request-sha256 SHA`. This checks the original evidence and reconstructs the exact outstanding request without running analysis. The host callback must consume the saved response idempotently. Recovery also supports `command_failed` and `timed_out` faults with verified external evidence or an archive for every terminal job. A failed job keeps its failure status and original charge. Recovery only reopens the callback. Plain `resume` cannot replay those faults. A changed budget, intervening pause, changed worker recipe or mismatched evidence blocks recovery.
 
+If a grant expired before a failed callback could save a verified `pause`, add `--record-pause FILE --expected-response-sha256 SHA256` to that reconcile command. This records only the original pause, keeps the loop paused and leaves all charges and authorizations intact. See the [recovery checks](skills/fse-loop/references/continuation.md).
+
 An automatic recovery can require both `--expected-revision` and `--expected-request-sha256` on `loop resume`. Keep the original task and its worker configuration. See [continuation and recovery](skills/fse-loop/references/continuation.md) and [search accounting](skills/fse-search/references/spec-and-accounting.md).
 
 ## Research monitoring

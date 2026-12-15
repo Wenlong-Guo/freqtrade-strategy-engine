@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import time
 from collections.abc import Mapping
@@ -270,12 +271,13 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
     original_remaining = {key: record["budget"][key] - record["spent"][key] for key in BUDGET}
     origin = record.get("pause_origin", "legacy") if record["state"] == "paused" else None
     kind = {"operator": "user_paused", "planner": "awaiting_project", "fault": "requires_reconciliation",
-            "legacy": "unknown_pause"}.get(origin) if origin is not None else None
+            "recorded": "recorded_pause", "legacy": "unknown_pause"}.get(origin) if origin is not None else None
     if record["state"] == "budget_exhausted":
         kind = "budget_exhausted"
     condition = {"user_paused": "operator_resume", "awaiting_project": "verify_project_checkpoint",
                  "requires_reconciliation": "verify_original_receipt", "unknown_pause": "verify_original_pause",
-                 "budget_exhausted": "verify_authorization"}.get(kind) if kind is not None else None
+                 "budget_exhausted": "verify_authorization",
+                 "recorded_pause": "verify_authorization"}.get(kind) if kind is not None else None
     return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
             "pause_origin": origin, "pause_kind": kind, "resume_condition": condition,
             "fault_code": _fault_code(record),
@@ -354,8 +356,9 @@ def _callback_evidence_ready(record: dict[str, Any], request: dict[str, Any]) ->
 
 
 def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
-                    expected_revision: int, expected_request_sha256: str) -> dict[str, Any]:
-    """Reopen one waiting or failed callback after the host verifies its original reply."""
+                    expected_revision: int, expected_request_sha256: str,
+                    record_pause: bytes | None = None, expected_response_sha256: str | None = None) -> dict[str, Any]:
+    """Reopen a verified callback, or record its original pause without reopening it."""
     record = store.loop_get(task)
     request = (record or {}).get("request")
     if (not record or type(expected_revision) is not int or record["revision"] != expected_revision
@@ -370,6 +373,17 @@ def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
     failed = _fault_code(record) in RECONCILABLE_FAILURES and record.get("awaiting_request_sha256") is None
     if not (waiting or failed):
         raise ValidationError("No matching failed continuation checkpoint.")
+    if record_pause is not None or expected_response_sha256 is not None:
+        if (not failed or not isinstance(record_pause, bytes) or not 0 < len(record_pause) <= MAX_SPEC_BYTES
+                or not isinstance(expected_response_sha256, str)
+                or hashlib.sha256(record_pause).hexdigest() != expected_response_sha256):
+            raise ValidationError("Recording a pause requires a fault and the exact verified response bytes.")
+        response = _decision(record_pause, request)
+        if response["action"] != "pause":
+            raise ValidationError("Only an original pause can be recorded without reopening the callback.")
+        _verify_saved_request(store, record, settings, expired_pause=True)
+        _save_decision(store, record, request, response, recorded_response_sha256=expected_response_sha256)
+        return loop_status(store, task)
     _verify_saved_request(store, record, settings)
     updated = {**record, "state": "active", "pause_reason": None, "pause_origin": None}
     updated.pop("fault_code", None)
@@ -379,10 +393,44 @@ def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
     return loop_status(store, task)
 
 
-def _verify_saved_request(store: Store, record: dict[str, Any], settings: WorkerSettings) -> None:
+def _expired_request_matches(record: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Only whole groups of grants expiring together can explain a smaller balance."""
+    saved = record["request"]
+    budget = saved.get("budget_remaining")
+    now = int(time.time())
+    if not isinstance(budget, dict) or current["budget_remaining"] != _remaining(record, now=now):
+        return False
+    original = budget.get("hyperopt_epochs")
+    remaining = current["budget_remaining"]["hyperopt_epochs"]
+    if type(original) is not int or original <= remaining:
+        return False
+    expired: dict[int, int] = {}
+    for grant in record.get("grants", []):
+        terms = {k: v for k, v in grant.items() if k not in ("spent", "grant_sha256")}
+        spent = grant.get("spent", 0)
+        if (digest(encode_json(terms)) != grant.get("grant_sha256") or type(spent) is not int
+                or not 0 <= spent <= grant["hyperopt_epochs"]):
+            return False
+        expiry = grant["expires_at"]
+        if expiry <= now:
+            expired[expiry] = expired.get(expiry, 0) + grant["hyperopt_epochs"] - spent
+    for expiry in sorted(expired, reverse=True):
+        remaining += expired[expiry]
+        if remaining == original:
+            payload = {k: v for k, v in current.items() if k != "request_sha256"}
+            payload["budget_remaining"] = {**current["budget_remaining"], "hyperopt_epochs": original}
+            return encode_json({**payload, "request_sha256": digest(encode_json(payload))}) == encode_json(saved)
+    return False
+
+
+def _verify_saved_request(store: Store, record: dict[str, Any], settings: WorkerSettings, *,
+                          expired_pause: bool = False) -> None:
     if record["source"] is not None and record["jobs"]:
         verify_external(store.project.root, record["source"])
-    if _request(store, record, settings, verify_only=True) != record["request"]:
+    current = _request(store, record, settings, verify_only=True)
+    matches = (current is not None and _expired_request_matches(record, current)
+               if expired_pause else current == record["request"])
+    if not matches:
         raise ValidationError("The original continuation evidence or authorization has changed.")
 
 
@@ -442,7 +490,8 @@ def _decision(raw: bytes, request: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
-def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any], response: dict[str, Any]) -> None:
+def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any], response: dict[str, Any], *,
+                   recorded_response_sha256: str | None = None) -> None:
     action = response["action"]
     if action == "defer":
         if not _callback_evidence_ready(record, request):
@@ -466,6 +515,10 @@ def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any]
         updated.update(state="completed")
     elif action == "pause":
         updated.update(state="paused", pause_origin="planner", pause_reason=response["reason"], step=record["step"] + 1)
+        if recorded_response_sha256 is not None:
+            updated.pop("fault_code", None)
+            updated["pause_origin"] = "recorded"
+            decision["recorded_response_sha256"] = recorded_response_sha256
     else:
         jobs = response["jobs"]
         if not isinstance(jobs, list) or not 1 <= len(jobs) <= 1000:
@@ -506,7 +559,10 @@ def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any]
                 refs.append(store.job_identity(spec))
             decision.update(candidate=candidate, hypothesis=hypothesis, jobs=refs, cost=cost)
             updated["pending"] = {"jobs": refs, "cost": cost, "candidate": candidate, "hypothesis": hypothesis}
-    store.loop_update(record["task"], record["revision"], updated, decision=(record["step"], decision), stage=staged)
+    saved = store.loop_update(record["task"], record["revision"], updated,
+                              decision=(record["step"], decision), stage=staged)
+    if saved is None and recorded_response_sha256 is not None:
+        raise ValidationError("The saved checkpoint changed during recovery.")
 
 
 def _admit(store: Store, record: dict[str, Any]) -> None:

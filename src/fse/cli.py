@@ -92,6 +92,9 @@ def _parser() -> argparse.ArgumentParser:
         if name in ("resume", "reconcile"):
             loop_action.add_argument("--expected-revision", type=int, required=name == "reconcile")
             loop_action.add_argument("--expected-request-sha256", required=name == "reconcile")
+        if name == "reconcile":
+            loop_action.add_argument("--record-pause", help="record a verified pause after grant expiry (JSON file or -)")
+            loop_action.add_argument("--expected-response-sha256", help="SHA-256 of the verified pause bytes")
         if name == "pause":
             loop_action.add_argument("--reason", help="operator reason to record")
     search = commands.add_parser("search", help="plan and reconcile a frozen indicator search")
@@ -146,7 +149,7 @@ def _spec_bytes(file: str, limit: int = MAX_SPEC_BYTES) -> bytes:
         return stream.read(limit + 1)
 
 
-def _search(root: Path, args: argparse.Namespace) -> object:
+def _search(root: Path, args: argparse.Namespace) -> dict:
     from .search import SearchError, freeze_search_budget, grid_points, plan_search, reconcile_search
     from .search_jobs import MAX_SEARCH_BYTES, file_hashes, reconcile_jobs
 
@@ -270,9 +273,12 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.action == "status":
                     result = loop_status(durable, args.task)
                 elif args.action == "reconcile":
+                    pause = _spec_bytes(args.record_pause) if args.record_pause is not None else None
                     result = reconcile_fault(durable, args.task, WorkerSettings.load(durable),
                                              expected_revision=args.expected_revision,
-                                             expected_request_sha256=args.expected_request_sha256)
+                                             expected_request_sha256=args.expected_request_sha256,
+                                             record_pause=pause,
+                                             expected_response_sha256=args.expected_response_sha256)
                 else:
                     settings = WorkerSettings.load(durable) if args.action == "resume" else None
                     result = set_pause(durable, args.task, settings, getattr(args, "reason", None),
@@ -320,10 +326,10 @@ def main(argv: list[str] | None = None) -> int:
                         raise ValidationError("Use --job without --include-spec when requesting a result.")
                     result = durable.result(args.job)
             elif args.command == "mcp":
-                from .server import serve
+                from .server import serve as serve_mcp
 
                 store.health()
-                serve(store)
+                serve_mcp(store)
                 return 0
             elif args.task is not None:
                 result = store.task(args.task)
