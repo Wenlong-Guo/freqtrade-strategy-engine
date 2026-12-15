@@ -290,8 +290,10 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
 
 
 def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: str | None, *,
-              expected_revision: int | None = None, expected_request_sha256: str | None = None) -> dict[str, Any]:
-    guarded = expected_revision is not None or expected_request_sha256 is not None
+              expected_revision: int | None = None, expected_request_sha256: str | None = None,
+              expected_recorded_response_sha256: str | None = None) -> dict[str, Any]:
+    recorded = expected_recorded_response_sha256 is not None
+    guarded = recorded or expected_revision is not None or expected_request_sha256 is not None
     if guarded and (settings is None or type(expected_revision) is not int or expected_revision < 0
                     or not isinstance(expected_request_sha256, str) or not DIGEST.fullmatch(expected_request_sha256)):
         raise ValidationError("Conditional recovery requires the exact revision and request SHA-256.")
@@ -299,12 +301,23 @@ def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: 
         record = store.loop_get(task)
         if record is None:
             raise ValidationError("No research loop is registered for this task.")
+        decision = record.get("decision") or {}
         if guarded and (record["state"] != "paused" or record["revision"] != expected_revision
-                        or record.get("pause_origin") != "planner" or record.get("pending")
-                        or (record.get("decision") or {}).get("action") != "pause"
-                        or (record.get("decision") or {}).get("request_sha256") != expected_request_sha256):
-            raise ValidationError("The saved planner checkpoint changed. Inspect the current pause before recovery.")
+                        or record.get("pause_origin") != ("recorded" if recorded else "planner")
+                        or record.get("pending") is not None or decision.get("action") != "pause"
+                        or decision.get("request_sha256") != expected_request_sha256):
+            raise ValidationError("The saved checkpoint changed. Inspect the current pause before recovery.")
         if settings is not None:
+            if record.get("pause_origin") == "recorded":
+                if (not isinstance(expected_recorded_response_sha256, str)
+                        or not DIGEST.fullmatch(expected_recorded_response_sha256)
+                        or decision.get("recorded_response_sha256") != expected_recorded_response_sha256
+                        or decision.get("reason") != record.get("pause_reason")
+                        or any(record.get(key) is not None for key in ("claim", "request", "awaiting_request_sha256"))):
+                    raise ValidationError("A recorded pause requires the exact stored response and a settled checkpoint.")
+                history = store.loop_history(task)
+                if not history or history[-1] != {"step": record["step"] - 1, "decision": decision}:
+                    raise ValidationError("The recorded pause does not match the last saved decision.")
             if record["state"] not in {"paused", "active"}:
                 raise ValidationError("Only an active or paused research loop can be resumed.")
             if _fault_code(record) in RECONCILABLE_FAILURES:

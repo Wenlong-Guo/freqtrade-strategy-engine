@@ -95,6 +95,9 @@ def _parser() -> argparse.ArgumentParser:
         if name == "reconcile":
             loop_action.add_argument("--record-pause", help="record a verified pause after grant expiry (JSON file or -)")
             loop_action.add_argument("--expected-response-sha256", help="SHA-256 of the verified pause bytes")
+        if name == "resume":
+            loop_action.add_argument("--expected-recorded-response-sha256",
+                                     help="bind a separately authorized resume to the recorded pause")
         if name == "pause":
             loop_action.add_argument("--reason", help="operator reason to record")
     search = commands.add_parser("search", help="plan and reconcile a frozen indicator search")
@@ -281,9 +284,11 @@ def main(argv: list[str] | None = None) -> int:
                                              expected_response_sha256=args.expected_response_sha256)
                 else:
                     settings = WorkerSettings.load(durable) if args.action == "resume" else None
+                    response_pin = getattr(args, "expected_recorded_response_sha256", None)
                     result = set_pause(durable, args.task, settings, getattr(args, "reason", None),
                                        expected_revision=getattr(args, "expected_revision", None),
-                                       expected_request_sha256=getattr(args, "expected_request_sha256", None))
+                                       expected_request_sha256=getattr(args, "expected_request_sha256", None),
+                                       expected_recorded_response_sha256=response_pin)
             elif args.command == "release":
                 durable = execution_store(store)
                 report = release_report(durable, args.job, _spec_bytes(args.file))

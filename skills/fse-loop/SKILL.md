@@ -28,7 +28,7 @@ Have the worker wait for native results. Invoke the analysis host when evidence 
 
 For asynchronous delivery, persist the original request identity before dispatch. Return `defer` with verdict `awaiting_response` while the reply is outstanding. On a verified reply, reconcile the exact revision and `awaiting_request_sha256` once. For `command_failed` or `timed_out` use `fault_request_sha256`. Require verified external evidence or complete archives for all terminal jobs. Keep failed jobs failed and never repeat them during callback recovery. The callback must read the saved reply on reentry. Preserve unknown delivery and conflicting replies for reconciliation.
 
-When grant expiry alone prevents recording a verified pause after a callback fault, use the [record-only procedure](references/continuation.md). Check `pause_origin=recorded` and the saved response digest. Keep this pause out of automated planner recovery.
+When grant expiry alone prevents recording a verified pause after a callback fault, use the [record-only procedure](references/continuation.md). Check `pause_origin=recorded` and the saved response digest. Keep this pause out of automated planner recovery. For a later authorized decision, require independent evidence and all three recorded-pause bindings.
 
 For a large space with distinct training outcomes, prefer native Hyperopt and freeze the selected parameters before ordinary retests. For a small or repetitive space, enumerate distinct points first. Compare planned, saved and unique trials. If the original epoch budget is insufficient, check for an explicit [additional grant](references/continuation.md#additional-hyperopt-epochs) before continuing. Never create a new task to bypass a limit.
 

@@ -142,6 +142,62 @@ class PauseReceiptTest(unittest.TestCase):
             self.record()
         self.store.loop_update.assert_not_called()
 
+    def recorded(self):
+        self.record()
+        saved = self.store.loop_update.call_args.args[2]
+        self.store.loop_update.reset_mock()
+        self.store.loop_get.return_value = {**saved, "revision": 5}
+        self.store.loop_history.return_value = [{"step": 3, "decision": saved["decision"]}]
+        return dict(expected_revision=5, expected_request_sha256=self.pin,
+                    expected_recorded_response_sha256=saved["decision"]["recorded_response_sha256"])
+
+    def test_recorded_pause_is_distinct_from_planner_and_operator_recovery(self):
+        pins = self.recorded()
+        row = self.store.loop_get.return_value
+        with patch("fse.loop._evidence_identity") as verify:
+            for fields in ({}, {"expected_recorded_response_sha256": pins["expected_recorded_response_sha256"]},
+                           {**pins, "expected_revision": 4}, {**pins, "expected_request_sha256": "0" * 64},
+                           {**pins, "expected_recorded_response_sha256": "0" * 64},
+                           {**pins, "expected_recorded_response_sha256": None}):
+                with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                    set_pause(self.store, "example", self.settings, None, **fields)
+            for change in (dict(pause_origin="planner"), dict(pause_origin="operator"), dict(request={}),
+                           dict(pending={}), dict(claim={}), dict(awaiting_request_sha256=self.pin),
+                           dict(pause_reason="different"), dict(recipe_sha256="changed")):
+                self.store.loop_get.return_value = {**row, **change}
+                with self.subTest(change=change), self.assertRaises(ValidationError):
+                    set_pause(self.store, "example", self.settings, None, **pins)
+            verify.assert_not_called()
+            self.store.loop_update.assert_not_called()
+            self.store.loop_get.return_value = row
+            history = self.store.loop_history.return_value
+            for stale in ([], [{"step": 4, "decision": row["decision"]}], [{"step": 3, "decision": {}}]):
+                self.store.loop_history.return_value = stale
+                with self.assertRaises(ValidationError):
+                    set_pause(self.store, "example", self.settings, None, **pins)
+            self.store.loop_history.return_value = history
+            self.store.loop_update.assert_not_called()
+            self.store.loop_update.return_value = None
+            with self.assertRaises(ValidationError):
+                set_pause(self.store, "example", self.settings, None, **pins)
+            verify.assert_called_once()
+            self.store.loop_update.assert_called_once()
+
+    def test_separate_guarded_cli_resume_preserves_receipt_and_expiry(self):
+        pins = self.recorded()
+        row = self.store.loop_get.return_value
+        with (patch("fse.cli.Project.load"), patch("fse.cli.open_store"),
+              patch("fse.cli.execution_store", return_value=self.store),
+              patch("fse.cli.WorkerSettings.load", return_value=self.settings),
+              patch("fse.loop._evidence_identity") as verify, patch("sys.stdout", new=io.StringIO())):
+            self.assertEqual(main(["loop", "resume", "--task", "example", "--expected-revision", "5",
+                                   "--expected-request-sha256", self.pin, "--expected-recorded-response-sha256",
+                                   pins["expected_recorded_response_sha256"]]), 0)
+        verify.assert_called_once_with(self.store, row)
+        self.store.loop_update.assert_called_once_with("example", 5, {
+            **row, "state": "active", "pause_origin": None, "pause_reason": None, "fault_code": None})
+        self.command.assert_not_called()
+
     def test_user_pause_and_stale_revision_always_win(self):
         for change in (dict(pause_origin="operator"), dict(revision=5), dict(claim={"id": "other"}),
                        dict(pending={}), dict(fault_code="verification_failed"), dict(state="active",
