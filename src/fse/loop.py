@@ -270,12 +270,12 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
     original_remaining = {key: record["budget"][key] - record["spent"][key] for key in BUDGET}
     origin = record.get("pause_origin", "legacy") if record["state"] == "paused" else None
     kind = {"operator": "user_paused", "planner": "awaiting_project", "fault": "requires_reconciliation",
-            "legacy": "unknown_pause"}.get(origin)
+            "legacy": "unknown_pause"}.get(origin) if origin is not None else None
     if record["state"] == "budget_exhausted":
         kind = "budget_exhausted"
     condition = {"user_paused": "operator_resume", "awaiting_project": "verify_project_checkpoint",
                  "requires_reconciliation": "verify_original_receipt", "unknown_pause": "verify_original_pause",
-                 "budget_exhausted": "verify_authorization"}.get(kind)
+                 "budget_exhausted": "verify_authorization"}.get(kind) if kind is not None else None
     return {**{key: record[key] for key in public}, "jobs": jobs, "phase": phase, "next_action": next_action,
             "pause_origin": origin, "pause_kind": kind, "resume_condition": condition,
             "fault_code": _fault_code(record),
@@ -340,6 +340,19 @@ def _evidence_identity(store: Store, record: dict[str, Any]) -> None:
             _analysis(store, job["job_id"], _verified_result(store, job), ref)
 
 
+def _callback_evidence_ready(record: dict[str, Any], request: dict[str, Any]) -> bool:
+    """A callback can report a verified failure without repeating the original job."""
+    evidence = request.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return False
+    if not record["jobs"]:
+        return record.get("source") is not None
+    return len(evidence) == len(record["jobs"]) and all(
+        isinstance(item, dict) and isinstance(item.get("state"), str) and item["state"] in TERMINAL
+        for item in evidence
+    )
+
+
 def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
                     expected_revision: int, expected_request_sha256: str) -> dict[str, Any]:
     """Reopen one waiting or failed callback after the host verifies its original reply."""
@@ -350,15 +363,12 @@ def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
             or record["task"] != task or record.get("pending") is not None or record.get("claim") is not None
             or not isinstance(request, dict) or request.get("request_sha256") != expected_request_sha256
             or settings.profile != record["profile"] or _recipe(settings) != record["recipe_sha256"]
-            or not request.get("evidence")):
+            or not _callback_evidence_ready(record, request)):
         raise ValidationError("No matching failed continuation checkpoint.")
     waiting = (record["state"] == "active" and record.get("pause_origin") is None
                and record.get("awaiting_request_sha256") == expected_request_sha256)
-    failed = (_fault_code(record) in RECONCILABLE_FAILURES
-              and record.get("awaiting_request_sha256") is None
-              and (bool(record["jobs"]) or record["source"] is not None))
-    if not (waiting or failed) or (record["jobs"] and any(
-            e.get("state") != "completed" for e in request["evidence"])):
+    failed = _fault_code(record) in RECONCILABLE_FAILURES and record.get("awaiting_request_sha256") is None
+    if not (waiting or failed):
         raise ValidationError("No matching failed continuation checkpoint.")
     _verify_saved_request(store, record, settings)
     updated = {**record, "state": "active", "pause_reason": None, "pause_origin": None}
@@ -435,9 +445,8 @@ def _decision(raw: bytes, request: dict[str, Any]) -> dict[str, Any]:
 def _save_decision(store: Store, record: dict[str, Any], request: dict[str, Any], response: dict[str, Any]) -> None:
     action = response["action"]
     if action == "defer":
-        if not request["evidence"] or (record["jobs"] and any(
-                item.get("state") != "completed" for item in request["evidence"])):
-            raise ValidationError("Only verified, completed evidence can wait for a deferred response.")
+        if not _callback_evidence_ready(record, request):
+            raise ValidationError("A deferred response requires verified external evidence or terminal job receipts.")
         # Release the lease without recording a decision or changing the immutable request.
         store.loop_update(record["task"], record["revision"], {
             **record, "claim": None, "awaiting_request_sha256": request["request_sha256"],

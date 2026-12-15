@@ -76,6 +76,63 @@ class ResumeGuardTest(unittest.TestCase):
                 self.reconcile()
         self.store.loop_update.assert_called_once()
 
+    def test_failed_receipt_can_wait_for_its_reply_without_changing_the_outcome(self):
+        from fse.loop import _save_decision
+
+        self.fault()
+        request = self.row["request"]
+        request["evidence"] = [{"job_id": "test", "state": "failed", "result_sha256": "c" * 64}]
+        active = dict(self.row, state="active", pause_origin=None, pause_reason=None,
+                      claim={"id": "one"}, step=3, spent={"jobs": 1})
+        _save_decision(self.store, active, request, {"action": "defer"})
+        waiting = dict(active, claim=None, awaiting_request_sha256=request["request_sha256"])
+        self.store.loop_update.assert_called_once_with("example", 9, waiting)
+        self.store.loop_update.reset_mock()
+        self.store.loop_get.return_value = waiting
+        with patch("fse.loop._request", return_value=request) as verify:
+            self.reconcile()
+            verify.assert_called_once_with(self.store, waiting, self.settings, verify_only=True)
+        self.store.loop_update.assert_called_once_with("example", 9, dict(active, claim=None))
+        self.assertEqual(request["evidence"][0]["state"], "failed")
+
+    def test_callback_fault_with_a_failed_receipt_still_requires_exact_evidence(self):
+        self.fault()
+        self.row["jobs"].append({"job_id": "other"})
+        request = self.row["request"]
+        request["evidence"].append({"job_id": "other", "state": "failed", "result_sha256": "c" * 64})
+        altered = dict(request, evidence=[*request["evidence"][:1], dict(request["evidence"][1], state="completed")])
+        with patch("fse.loop._request", return_value=altered), self.assertRaises(ValidationError):
+            self.reconcile()
+        self.store.loop_update.assert_not_called()
+        with patch("fse.loop._request", return_value=request):
+            self.reconcile()
+        self.store.loop_update.assert_called_once_with(
+            "example", 9, dict(self.row, state="active", pause_origin=None, pause_reason=None))
+
+    def test_unfinished_or_missing_receipts_cannot_wait_or_reconcile(self):
+        from fse.loop import _save_decision
+
+        self.fault()
+        request = self.row["request"]
+        for evidence in ([], [{}], [{"state": "claimed"}], [{"state": "queued"}],
+                         [{"state": "failed"}, {"state": "completed"}]):
+            with self.subTest(evidence=evidence):
+                request["evidence"] = evidence
+                with self.assertRaises(ValidationError):
+                    _save_decision(self.store, self.row, request, {"action": "defer"})
+                with patch("fse.loop._request", return_value=request), self.assertRaises(ValidationError):
+                    self.reconcile()
+        self.store.loop_update.assert_not_called()
+
+    def test_external_receipts_still_use_the_original_source(self):
+        self.fault()
+        self.row.update(jobs=[], source={"ref": "archive"})
+        self.row["request"]["evidence"] = [{"receipt": "external"}]
+        with patch("fse.loop._request", return_value=self.row["request"]) as verify:
+            self.reconcile()
+            verify.assert_called_once_with(self.store, self.row, self.settings, verify_only=True)
+        self.store.loop_update.assert_called_once()
+
     def test_reconcile_fails_closed_on_other_faults_or_changed_evidence(self):
         self.fault()
         for key, value in (("revision", 10), ("pause_origin", "operator"), ("pause_origin", "planner"),
