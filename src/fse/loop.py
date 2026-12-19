@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -247,7 +248,9 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
         progress = store.job_progress(ref["job_id"]) if job["state"] == "claimed" else None
         jobs.append({**ref, "state": job["state"], **({"execution": progress} if progress is not None else {})})
     phase, next_action = record["state"], None
-    if phase == "active":
+    if phase == "awaiting_event":
+        next_action = "verify_successor_event"
+    elif phase == "active":
         if record["pending"] is not None:
             phase, next_action = "decision_saved", "submit"
         elif any(job["state"] not in TERMINAL for job in jobs):
@@ -282,6 +285,8 @@ def loop_status(store: Store, task: str) -> dict[str, Any]:
             "pause_origin": origin, "pause_kind": kind, "resume_condition": condition,
             "fault_code": _fault_code(record),
             "awaiting_request_sha256": record.get("awaiting_request_sha256"),
+            **({"retired_request_sha256": record["retired_callback"]["request"]["request_sha256"]}
+               if record.get("retired_callback") else {}),
             "fault_request_sha256": (record.get("request") or {}).get("request_sha256") if origin == "fault" else None,
             "reserved_hyperopt_epochs": record["spent"]["hyperopt_epochs"] +
                 sum(item.get("spent", 0) for item in record.get("grants", [])),
@@ -327,16 +332,27 @@ def set_pause(store: Store, task: str, settings: WorkerSettings | None, reason: 
             _evidence_identity(store, record)
             if record["state"] == "active":
                 break
-            updates = {"state": "active", "pause_reason": None, "pause_origin": None, "claim": None,
+            target = "awaiting_event" if record.get("retired_callback") else "active"
+            updates = {"state": target, "pause_reason": None, "pause_origin": None, "claim": None,
                        "fault_code": None}
+            if target == "awaiting_event":
+                pin = record["retired_callback"]["request"]["request_sha256"]
+                if (record.get("pause_origin") != "operator" or record.get("awaiting_request_sha256") != pin
+                        or record.get("request") != {"sealed_request_sha256": pin}):
+                    raise ValidationError("The operator pause no longer matches the sealed callback.")
+                updates.update(request=None, awaiting_request_sha256=None)
         else:
             why = _text(reason or "user_paused", "pause reason")
             if record["state"] == "paused" and record.get("pause_origin") == "operator" and record["pause_reason"] == why:
                 break
-            if record["state"] not in {"active", "paused"}:
+            if record["state"] not in {"active", "paused", "awaiting_event"}:
                 raise ValidationError("Only an active or waiting research loop can be paused.")
             updates = {"state": "paused", "pause_reason": why, "pause_origin": "operator", "claim": None}
-            if record.get("request") and (record.get("claim") or _fault_code(record) in RECONCILABLE_FAILURES):
+            if record.get("retired_callback"):
+                # Older readers resume a pause as active. Block their tick and their reconciliation.
+                pin = record["retired_callback"]["request"]["request_sha256"]
+                updates.update(request={"sealed_request_sha256": pin}, awaiting_request_sha256=pin)
+            elif record.get("request") and (record.get("claim") or _fault_code(record) in RECONCILABLE_FAILURES):
                 # An operator pause can supersede an in-flight delivery or its fault, never its identity.
                 updates["awaiting_request_sha256"] = record["request"]["request_sha256"]
         if store.loop_update(task, record["revision"], {**record, **updates}) is not None:
@@ -403,6 +419,84 @@ def reconcile_fault(store: Store, task: str, settings: WorkerSettings, *,
     updated.pop("awaiting_request_sha256", None)
     if store.loop_update(task, expected_revision, updated) is None:
         raise ValidationError("The saved checkpoint changed during recovery.")
+    return loop_status(store, task)
+
+
+def handoff_undelivered(store: Store, task: str, settings: WorkerSettings, *, stage: str,
+                        expected_revision: int, expected_request_sha256: str,
+                        guard: Callable[[str, int, bytes], AbstractContextManager[dict[str, Any]]]) -> dict[str, Any]:
+    """Host-only handoff. The trusted transport guard holds its exclusion through the write.
+
+    It must authenticate the original no-send record, fence its sender, reject any
+    attempt, reply or conflict, and verify current authority. Activation additionally
+    requires an independent eligible event and a compatible receiver. No CLI flags
+    or callback responses can provide these checks.
+    """
+    row = store.loop_get(task)
+    if (stage not in ("seal", "activate") or not row or row["task"] != task
+            or type(expected_revision) is not int or expected_revision < 0 or row["revision"] != expected_revision
+            or not isinstance(expected_request_sha256, str) or not DIGEST.fullmatch(expected_request_sha256)
+            or settings.profile != row["profile"] or _recipe(settings) != row["recipe_sha256"]
+            or any(row.get(k) is not None for k in ("claim", "pending", "pause_origin", "pause_reason", "fault_code"))):
+        raise ValidationError("No matching undelivered callback checkpoint.")
+    retired = row.get("retired_callback")
+    activating = stage == "activate"
+    if activating:
+        if (row["state"] != "awaiting_event" or not isinstance(retired, dict)
+                or row.get("request") is not None or row.get("awaiting_request_sha256") is not None):
+            raise ValidationError("No sealed callback is waiting for an event.")
+        request = retired.get("request")
+    else:
+        if (row["state"] != "active" or retired is not None
+                or row.get("awaiting_request_sha256") != expected_request_sha256):
+            raise ValidationError("Only a deferred callback can be sealed.")
+        request = row.get("request")
+    if (not isinstance(request, dict) or request.get("request_sha256") != expected_request_sha256
+            or not _callback_evidence_ready(row, request)):
+        raise ValidationError("The undelivered request or terminal receipts changed.")
+    raw = encode_json(request).encode("ascii")
+    body = {k: v for k, v in request.items() if k != "request_sha256"}
+    if len(raw) > MAX_REQUEST_BYTES or digest(encode_json(body)) != expected_request_sha256:
+        raise ValidationError("The saved callback bytes do not match the original digest.")
+    committed = False
+    with guard(stage, expected_revision, raw) as receipt:
+        expected = {"stage": stage, "project_id": store.project_id, "task": task, "step": row["step"],
+                    "revision": expected_revision, "request_sha256": expected_request_sha256,
+                    "status": "verified_no_send"}
+        pins = ("proof_sha256", "authorization_sha256") + (("event_sha256",) if activating else ())
+        exact_object(receipt, *expected, *pins)
+        if (any(type(receipt[k]) is not type(v) or receipt[k] != v for k, v in expected.items())
+                or any(not isinstance(receipt[k], str) or not DIGEST.fullmatch(receipt[k]) for k in pins)):
+            raise ValidationError("Transport evidence does not match the exact checkpoint.")
+        _verify_saved_request(store, {**row, "request": request}, settings)
+        proof = {k: receipt[k] for k in ("proof_sha256", "authorization_sha256")}
+        history = row.get("callback_handoffs", [])
+        identities = {expected_request_sha256, hashlib.sha256(raw).hexdigest(), proof["authorization_sha256"]}
+        for item in history:
+            identities.update((item["event_sha256"], item["proof_sha256"], item["request"]["request_sha256"]))
+        if proof["proof_sha256"] in identities:
+            raise ValidationError("The no-send proof must identify this delivery alone.")
+        if retired is None:
+            sealed = {"request": request, "revision": expected_revision, **proof}
+            updated = {**row, "state": "awaiting_event", "retired_callback": sealed, "request": None}
+            del updated["awaiting_request_sha256"]
+        else:
+            event = receipt["event_sha256"]
+            if (any(retired.get(k) != v for k, v in proof.items())
+                    or event == proof["proof_sha256"] or event in identities):
+                raise ValidationError("Missing independent event or changed transport proof.")
+            entry = {**retired, "event_sha256": event, "activation_revision": expected_revision}
+            updated = {**row, "state": "active", "callback_handoffs": [*history, entry]}
+            del updated["retired_callback"]
+            successor = _bind_request(body, updated)
+            if len(encode_json(successor)) > MAX_REQUEST_BYTES:
+                raise ValidationError("Cannot prepare a bounded successor request.")
+            updated["request"] = successor
+        if store.loop_update(task, expected_revision, updated) is None:
+            raise ValidationError("The saved checkpoint changed during handoff.")
+        committed = True
+    if not committed:
+        raise ValidationError("The guard suppressed a handoff failure. Inspect the checkpoint.")
     return loop_status(store, task)
 
 
@@ -482,6 +576,15 @@ def _request(store: Store, record: dict[str, Any], settings: WorkerSettings, *,
         "budget_remaining": _remaining(record), "evidence": evidence, "prior_jobs": record["prior_jobs"],
         "previous_decision": record["decision"], "historical_verdict": status, "historical_source": record["source"],
     }
+    return _bind_request(payload, record)
+
+
+def _bind_request(payload: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    history = record.get("callback_handoffs")
+    if history and history[-1]["request"]["step"] == record["step"]:
+        last = history[-1]
+        payload["callback_origin"] = {"request_sha256": last["request"]["request_sha256"],
+                                      "proof_sha256": last["proof_sha256"], "event_sha256": last["event_sha256"]}
     return {**payload, "request_sha256": digest(encode_json(payload))}
 
 
@@ -598,7 +701,7 @@ def _admit(store: Store, record: dict[str, Any]) -> None:
 
 
 def _tick(store: Store, record: dict[str, Any], settings: WorkerSettings) -> None:
-    if record.get("awaiting_request_sha256") is not None:
+    if record.get("retired_callback") is not None or record.get("awaiting_request_sha256") is not None:
         return
     if _recipe(settings) != record["recipe_sha256"]:
         raise ValidationError("Restore the originally authorized continuation and worker settings.")

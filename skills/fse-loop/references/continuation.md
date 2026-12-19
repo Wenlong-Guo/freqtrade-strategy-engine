@@ -89,6 +89,17 @@ Retry with the same key and identical bytes. Conflicting reuse fails. The origin
 
 For `budget_exhausted`, pass `--resume` only when the approved increase covers the shortfall and all other limits still fit. An operator pause remains in effect until an explicit `loop resume`.
 
+## Undelivered callbacks
+
+Ordinary reconciliation reopens the original request. For a deferred callback that the transport conclusively proves was never sent, a trusted host may use `fse.loop.handoff_undelivered(store, task, settings, stage=..., expected_revision=..., expected_request_sha256=..., guard=...)`. No CLI or MCP write operation exposes this interface. A missing reply, timeout or new destination establishes neither non-delivery nor eligibility.
+
+1. Read the current revision and deferred request digest. At `stage="seal"` retain the original bytes and transport proof. The store enters `awaiting_event` with `retired_request_sha256` and no active request. A user pause overrides this wait. Resuming the operator pause restores only the wait.
+2. Use a fresh revision with the same original digest for `stage="activate"`. Require the same proof and authority, an independent eligible event and a compatible receiver. Activation saves the successor before dispatch. Its optional `callback_origin` binds the retired request digest, proof digest and event digest to the same step. Include that object when checking the new request digest. Resolve the event against the protected host record. Never treat the digest as authorization.
+
+The host supplies a context manager factory `guard(stage, revision, canonical_request_bytes)`. Before yielding, authenticate the original immutable transport record and the current authority. Durably fence the original sender and reject attempts, consumption, outstanding work, late replies and conflicting evidence. Keep transport exclusion through the conditional store write. Use a separate transport lock that does not block the store transaction. The guard must raise on uncertainty. Never implement it by relaying untrusted JSON.
+
+Yield exactly `stage`, `project_id`, `task`, `step`, `revision`, `request_sha256`, `status="verified_no_send"`, `proof_sha256` and `authorization_sha256`. On activation also yield `event_sha256`. These identify verified records kept by the host. FSE verifies the bindings, original evidence and revision. It cannot verify host transport logs. Keep the original sender fenced across restarts and rollback. Recheck conflicts at actual dispatch. Reject older writers until compatibility is proved. If acknowledgement is lost, read the store and transport journal before acting. Neither transition dispatches work, records a decision, advances the step or grants budget.
+
 ## Conditional recovery
 
 Persist a dispatch intent keyed by the original request hash before contacting an asynchronous handler. If the outcome is unknown, reconcile that intent with the original transport. Return `defer` only for verified external evidence or a verified terminal receipt for every job. Both `completed` and `failed` are terminal. A failure receipt documents the failure and cannot substitute for a successful result. The worker releases its claim, keeps the request active in phase `awaiting_response`, and skips the callback until reconciliation. This records no verdict, advances no step and spends no budget. An operator pause still takes precedence. An explicit resume from that pause restores the wait.

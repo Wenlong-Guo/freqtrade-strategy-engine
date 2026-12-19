@@ -649,7 +649,9 @@ class Store:
             resume = grant.get("resume_budget_exhausted") is True
             protected = ("anchor_sha256", "start_sha256", "task", "profile", "budget", "spent", "jobs",
                          "next_iteration", "candidate", "hypothesis", "versions", "prior_jobs", "source",
-                         "pending", "decision", "claim", "request")
+                         "pending", "decision", "claim", "request", "retired_callback", "callback_handoffs")
+            if saved.get("retired_callback") is not None:
+                raise StoreError("A sealed callback cannot accept a new grant.")
             if any(record.get(key) != saved.get(key) for key in protected):
                 raise StoreError("A Hyperopt grant may only append to the grant ledger.")
             if resume:

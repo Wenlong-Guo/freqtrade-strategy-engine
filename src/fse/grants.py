@@ -71,7 +71,7 @@ def grant_hyperopt(store, task: str, raw: bytes, *, now: int | None = None,
                     "grant": existing, "revision": record["revision"], "replayed": True}
         if existing.get("evidence_sha256") == grant["evidence_sha256"]:
             raise ValidationError("Authorization evidence is already bound to another idempotency_key.")
-    if record.get("request") is not None:
+    if record.get("request") is not None or record.get("retired_callback") is not None:
         raise ValidationError("A continuation request is already persisted; let that callback settle before granting.")
     if record.get("claim") and record["claim"].get("expires", 0) > current_time:
         raise ValidationError("A continuation claim is in progress; retry the grant after it completes or expires.")
